@@ -31,6 +31,21 @@ test('decodes all 25 campaign .map binaries and 9 arena .map binaries without er
     assert.equal(parsed.tiles[0].length, parsed.height);
   }
 
+  // Verify trampoline g-markers (kind===2) keep trajectory [dir, dist] alongside trampoline pickup (type===1)
+  const map2Buf = fs.readFileSync(path.join(ASSETS_DIR, 'maps/campaign/map2.map'));
+  const map2 = parseMapBinary(map2Buf);
+  const tramps = map2.pickups.filter((p) => p.type === 1);
+  const trampMarkers = map2.markers.filter((m) => m.kind === 2);
+  assert.ok(tramps.length >= 4, 'map2 should expose trampoline pads');
+  assert.equal(trampMarkers.length, tramps.length, 'map2 must retain g(2) jump trajectory markers');
+  assert.ok(trampMarkers.every((m) => m.params.length >= 2 && m.params[1] > 0), 'trampoline markers must contain jump distance');
+
+  // Verify k.java:177 campaign map-bug workarounds (map7 (5,29) & map17 (10,10) skipped only with campaignIndex)
+  const map7Parsed = parseMapBinary(fs.readFileSync(path.join(ASSETS_DIR, 'maps/campaign/map7.map')), { campaignIndex: 7 });
+  assert.equal(map7Parsed.obstacles.some((o) => o.tx === 5 && o.ty === 29), false, 'map7 (5,29) bug blocker must be skipped');
+  const map17Parsed = parseMapBinary(fs.readFileSync(path.join(ASSETS_DIR, 'maps/campaign/map17.map')), { campaignIndex: 17 });
+  assert.equal(map17Parsed.obstacles.some((o) => o.tx === 10 && o.ty === 10), false, 'map17 (10,10) bug blocker must be skipped');
+
   const txt = fs.readFileSync(path.join(ASSETS_DIR, 'maps/list'), 'utf8');
   const list = parseMapsList(txt);
   for (const name of [...list.dm, ...list.tm, ...list.ctf]) {

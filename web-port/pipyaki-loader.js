@@ -458,19 +458,25 @@ export function parseMapBinary(rawBytes, { campaignIndex = -1, campaignUnbeaten 
           initialTraps.push({
             tx,
             ty,
-            trapKind: params[0], // 0=rake(11), 1=sock(10), 2=trap(13), 3..6=melon/bouncy(5)
+            trapKind: params[0], // 0=rake(11), 1=banana(10), 2=mine(13), 3..6=bouncy melon(5)
             mpModeFilter: params[1],
           });
+          // Also preserve g(1, tx, ty, params) marker for c=12 trap triggers (k.java:346,406, v.java:287)
+          markers.push({ kind: 1, tx, ty, params });
         } else if (kind === 2) {
           if (params[0] < 4) {
             pickups.push({ type: 1, tx, ty, respawn: false, campaignFilter: 2 });
           }
+          // Preserve g(2, tx, ty, params) trampoline trajectory [dir, distTiles] (k.java:356-406, q.java:3282)
+          markers.push({ kind: 2, tx, ty, params });
         } else if (kind === 3) {
           // Port of k.c() (decompiled-cfr/k.java:592-663)
           const itemIdx = params[0];
           const respawn = params[1] === 1;
           const modeFilter = params[2];
           pickups.push({ itemIdx, tx, ty, respawn, modeFilter, isKind3: true });
+          // Preserve g(3, tx, ty, params) marker for c=13 pickup triggers (k.java:350,406, v.java:294)
+          markers.push({ kind: 3, tx, ty, params });
         } else if (kind === 4 || kind === 5) {
           markers.push({ kind, tx, ty, params });
         } else if (kind === 6) {

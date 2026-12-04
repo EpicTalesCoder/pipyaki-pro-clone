@@ -26,7 +26,7 @@ import {
   saveSettings,
   SHELL_STRINGS,
 } from './storage-i18n.js';
-import { PipyakiWorld } from './pipyaki-sim.js';
+import { calcMaxHp, PipyakiWorld } from './pipyaki-sim.js';
 import { renderIntro, renderMenu, renderModalBox, renderWorld, VIEW_H, VIEW_W } from './render-original.js';
 import { mountPhaserRuntime } from './phaser-engine.js';
 import { MultiplayerClient, bindMultiplayerLobby } from './multiplayer.js';
@@ -319,15 +319,19 @@ async function main() {
     // Left start button
     const nextLbl = state.menu.shopContext === 'between_levels'
       ? `Màn ${campaignSave.curLevel + 1}!`
-      : (font.tMain(16) || 'Thoát');
+      : state.menu.shopContext === 'in_level'
+        ? 'Chiến đấu'
+        : (font.tMain(16) || 'Thoát');
     nodes.push({
       id: 'shop_go',
       fx: -84,
       fy: 0,
       visible: true,
-      iconFrame: state.menu.shopContext === 'between_levels' ? 0 : 24,
+      iconFrame: state.menu.shopContext === 'between_levels' || state.menu.shopContext === 'in_level' ? 0 : 24,
       label: nextLbl,
-      title: state.menu.shopContext === 'between_levels' ? `Vào màn ${campaignSave.curLevel + 1}` : 'Quay lại Menu',
+      title: state.menu.shopContext === 'between_levels'
+        ? `Vào màn ${campaignSave.curLevel + 1}`
+        : state.menu.shopContext === 'in_level' ? 'Quay lại màn chơi' : 'Quay lại Menu',
     });
 
     // Row 0 (y = 0): 14 weapons ordered by WEAPON_SHOP_ORDER
@@ -532,6 +536,25 @@ async function main() {
     return true;
   }
 
+  function syncShopToWorldPlayer() {
+    const p = state.world?.player;
+    if (!p) return;
+    p.coins = campaignSave.coins;
+    p.weapons = [...campaignSave.weapons];
+    p.items = [...campaignSave.items];
+    p.skills = [...campaignSave.skills];
+    const oldMax = p.maxHp;
+    const newMax = calcMaxHp(p.charType, p.skills?.[0] || 0, state.world.themeLevel, true, state.world.isCampaign);
+    p.maxHp = newMax;
+    if (newMax > oldMax) p.hp += newMax - oldMax;
+  }
+
+  function closeInLevelShop() {
+    syncShopToWorldPlayer();
+    clearInputQueues();
+    state.phase = 'world';
+  }
+
   function handleMenuConfirm() {
     const id = state.menu.selectedId;
     const node = state.menu.nodes.find((n) => n.id === id);
@@ -545,6 +568,8 @@ async function main() {
       if (id === 'shop_go') {
         if (state.menu.shopContext === 'between_levels') {
           launchCampaignLevel(campaignSave.curLevel);
+        } else if (state.menu.shopContext === 'in_level') {
+          closeInLevelShop();
         } else {
           openMenuScreen('play', 'shop');
         }
@@ -689,6 +714,7 @@ async function main() {
     audio.playSfx('menu_move');
     if (state.menu.screenId === 'workshop') {
       if (state.menu.shopContext === 'between_levels') launchCampaignLevel(campaignSave.curLevel);
+      else if (state.menu.shopContext === 'in_level') closeInLevelShop();
       else openMenuScreen('play', 'shop');
       return;
     }
@@ -714,10 +740,11 @@ async function main() {
     saveCampaignSave(campaignSave);
 
     const bytes = await assets.loadMapBytes(`campaign/map${clamped}.map`);
-    const parsedMap = parseMapBinary(bytes, { sheets: assets.sheets });
+    const parsedMap = parseMapBinary(bytes, { campaignIndex: clamped });
 
     state.world = new PipyakiWorld(parsedMap, {
       isCampaign: true,
+      cutsceneAutoPlay: clamped === 0,
       friendlyFire: false,
       weatherEnabled: settings.weather,
       bloodEnabled: settings.blood,
@@ -730,6 +757,21 @@ async function main() {
         if (msg) {
           openModal({ badgeFrame: 0, text: msg, footerLabel: 'Tiếp tục', onConfirm: closeModal });
         }
+      },
+      onOpenShop(actor) {
+        clearInputQueues();
+        if (actor) {
+          campaignSave.coins = actor.coins;
+          campaignSave.weapons = [...actor.weapons];
+          campaignSave.items = [...actor.items];
+          campaignSave.skills = [...actor.skills];
+          campaignSave.primary = actor.primaryWeapon;
+          campaignSave.secondary = actor.secondaryWeapon;
+          saveCampaignSave(campaignSave);
+        }
+        state.menu.shopContext = 'in_level';
+        audio.playSfx('menu_ok');
+        openMenuScreen('workshop');
       },
       onCampaignEnd(victory, stats) {
         handleCampaignEnd(clamped, victory, stats);
@@ -744,7 +786,9 @@ async function main() {
     if (story) {
       openModal({
         badgeKind: 'pipyaka',
-        text: `\`2~Màn ${clamped + 1}/${TOTAL_CAMPAIGN_LEVELS}\n\n\`0~${story}`,
+        text: clamped === 0
+        ? `\`2~Mở đầu — Cốt truyện\n\n\`0~${story}`
+        : `\`2~Màn ${clamped}/${TOTAL_CAMPAIGN_LEVELS - 1}\n\n\`0~${story}`,
         footerLabel: 'Chiến đấu!',
         onConfirm: closeModal,
       });
@@ -752,6 +796,14 @@ async function main() {
   }
 
   function handleCampaignEnd(levelIdx, victory, stats) {
+    // Port of fb.java:1521-1529: completing/skipping map0 intro cutscene enters map1 immediately
+    if (levelIdx === 0 && victory) {
+      campaignSave.unlockedLevel = Math.max(campaignSave.unlockedLevel, 1);
+      campaignSave.curLevel = 1;
+      saveCampaignSave(campaignSave);
+      launchCampaignLevel(1);
+      return;
+    }
     const p = stats?.player;
     if (victory && p) {
       campaignSave.coins = p.coins;
@@ -1073,6 +1125,12 @@ async function main() {
 
     // Gameplay inputs
     if (state.phase === 'world' && state.world) {
+      if (state.world.specialCutscene && state.world.isCampaign) {
+        if (['Enter', 'Space', 'Digit5', 'Digit0', 'Numpad0', 'KeyC', 'Escape', 'KeyQ', 'KeyE', 'Backspace'].includes(code)) {
+          queuedCmds.push({ type: 'skipCutscene' });
+        }
+        return;
+      }
       const dir = mapKeyDirection(code);
       if (dir !== -1 && !e.repeat) {
         const now = performance.now();
@@ -1088,6 +1146,8 @@ async function main() {
         queuedCmds.push({ type: 'firePrimary' });
       } else if (key === '*' || code === 'KeyF' || code === 'ShiftLeft' || code === 'ShiftRight' || code === 'NumpadMultiply') {
         queuedCmds.push({ type: 'fireSecondary' });
+      } else if (code === 'Digit0' || code === 'Numpad0' || code === 'KeyC') {
+        queuedCmds.push({ type: 'interact' });
       } else if (key === '#' || code === 'Tab' || code === 'Digit3') {
         openQuickSelect();
       } else if (code === 'Digit9') {
@@ -1183,6 +1243,10 @@ async function main() {
     }
 
     if (state.phase === 'world' && state.world) {
+      if (state.world.specialCutscene && state.world.isCampaign) {
+        queuedCmds.push({ type: 'skipCutscene' });
+        return;
+      }
       if (ly > VIEW_H - 34) {
         if (lx < 28) openMenuScreen('pause');
         else if (lx > VIEW_W - 48) openQuickSelect();
@@ -1296,16 +1360,20 @@ async function main() {
     }
     let firePrimary = false;
     let fireSecondary = false;
+    let interact = false;
+    let skipCutscene = false;
     let useItem = -1;
     for (const cmd of queuedCmds) {
       if (cmd.type === 'firePrimary') firePrimary = true;
       else if (cmd.type === 'fireSecondary') fireSecondary = true;
+      else if (cmd.type === 'interact') interact = true;
+      else if (cmd.type === 'skipCutscene') skipCutscene = true;
       else if (cmd.type === 'useItem') useItem = cmd.itemIdx;
     }
     queuedCmds.length = 0;
     const dashDir = pendingDashDir;
     pendingDashDir = -1;
-    const pkt = { moveDir, firePrimary, fireSecondary, dashDir };
+    const pkt = { moveDir, firePrimary, fireSecondary, interact, skipCutscene, dashDir };
     if (useItem !== -1) pkt.useItem = useItem;
     return pkt;
   }

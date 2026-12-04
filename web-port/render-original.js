@@ -597,7 +597,7 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
   const podStrip = sheets.teamPods;
   if (podStrip) {
     for (const actor of world.actors) {
-      if (actor.dead || (actor.invisTicks > 0 && actor !== world.player)) continue;
+      if (actor.dead || (world.cutsceneAutoPlay && actor === world.player) || (actor.invisTicks > 0 && actor !== world.player)) continue;
       if (actor.dashing && actor.dashInvuln) continue;
       const sx = Math.round(actor.px / 10 - camX);
       const sy = Math.round(actor.py / 10 - camY);
@@ -622,7 +622,7 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
   // 5. Pickup shadows + CTF flag shadows
   const dropShadow = sheets.flashYellowSmall || sheets.shadowSmall;
   for (const pk of world.pickups) {
-    if (pk.removed || pk.hideShadow) continue;
+    if (pk.removed || pk.hideShadow || world.isPickupBlockedByObstacle?.(pk)) continue;
     const sx = Math.round(pk.x - camX);
     const sy = Math.round(pk.y - camY);
     if (dropShadow) {
@@ -642,7 +642,7 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
   for (let y = mStY; y < mEnY; y++) {
     // 6a. Non-solid pickups (trampoline etc)
     for (const pk of world.pickups) {
-      if (!pk.removed && !pk.raised && pk.ty === y && pk.tx >= mStX && pk.tx < mEnX) {
+      if (!pk.removed && !pk.raised && !world.isPickupBlockedByObstacle?.(pk) && pk.ty === y && pk.tx >= mStX && pk.tx < mEnX) {
         drawPickup(g, pk, camX, camY, sheets, state.tick);
       }
     }
@@ -663,7 +663,7 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
 
     // 6d. Alive Characters at row y
     for (const actor of world.actors) {
-      if (!actor.dead && actor.ty === y && actor.tx >= mStX && actor.tx < mEnX) {
+      if (!actor.dead && !(world.cutsceneAutoPlay && actor === world.player) && actor.ty === y && actor.tx >= mStX && actor.tx < mEnX) {
         drawActor(g, actor, world, camX, camY, sheets, state.tick);
       }
     }
@@ -677,9 +677,9 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
       }
     }
 
-    // 6f. Raised pickups (coins, powerups, ammo boxes)
+    // 6f. Raised pickups (coins, powerups, ammo boxes) — hidden while covered by solid obstacle/prop (s.java:445)
     for (const pk of world.pickups) {
-      if (!pk.removed && pk.raised && pk.ty === y && pk.tx >= mStX && pk.tx < mEnX) {
+      if (!pk.removed && pk.raised && !world.isPickupBlockedByObstacle?.(pk) && pk.ty === y && pk.tx >= mStX && pk.tx < mEnX) {
         drawPickup(g, pk, camX, camY, sheets, state.tick);
       }
     }
@@ -756,6 +756,7 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
 
   // Dying character death animations + HP/Armor pods
   for (const actor of world.actors) {
+    if (world.cutsceneAutoPlay && actor === world.player) continue;
     if (actor.dead && actor.deathTimer > 0) {
       drawActor(g, actor, world, camX, camY, sheets, state.tick);
     } else if (!actor.dead && (!actor.invisTicks || actor === world.player)) {
@@ -785,11 +786,19 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
     g.fillRect(0, 0, VIEW_W, VIEW_H);
   }
 
+  // Context `[0]` interact cue (fb.java:4784 menu/pointer_key.png) for chests, wells, switches & harvest props
+  if (!asBackdrop && world.player && !world.player.dead && !world.cutsceneAutoPlay) {
+    drawInteractCue(g, world, camX, camY, sheets, font, state.tick);
+  }
+
   // Cutscene black bars (ab.x)
   if (world.letterbox > 0) {
     g.setColor(0, 0, 0);
     g.fillRect(0, 0, VIEW_W, world.letterbox);
     g.fillRect(0, VIEW_H - world.letterbox, VIEW_W, world.letterbox);
+    if (!asBackdrop && world.specialCutscene && !world.finished) {
+      font.drawText(g, '[Enter / 0 / Click] Bỏ qua', VIEW_W / 2, VIEW_H - 16, VIEW_W - 8, 2, 2);
+    }
     return;
   }
 
@@ -817,6 +826,9 @@ export function renderWorld(g, state, assets, font, asBackdrop = false) {
   }
 
   // HUD Bottom-Left: Coins + Eggs (offset clear of Pause softkey at x=2..22, y=298..318) & Bottom-Right: Equipped Primary/Secondary Weapon Count
+  if (world.specialCutscene && !world.finished) {
+    font.drawText(g, '[0] Bỏ qua cắt cảnh', VIEW_W / 2, VIEW_H - 36, VIEW_W - 12, 2, 2);
+  }
   const p = world.player;
   const hudBottomY = VIEW_H - 19;
   if (p) {
@@ -919,7 +931,7 @@ function drawPickup(g, pk, camX, camY, sheets, tick) {
     case 2: strip = sheets.berserker; frame = Math.floor(tick / 3) % (strip?.h || 12); break;
     case 3: strip = sheets.invisible; frame = Math.floor(tick / 3) % (strip?.h || 12); break;
     case 4: strip = sheets.banana; frame = 0; break;
-    case 5: strip = sheets.mine; frame = 0; break;
+    case 5: strip = sheets.sockWeapon || sheets.mine; frame = 0; break;
     case 7: strip = sheets.brick; frame = 0; break;
     case 8: strip = sheets.rabberMelon; frame = Math.floor(tick / 4) % 3; break;
     case 9: strip = sheets.melonThr; frame = Math.floor(tick / 4) % 3; break;
@@ -1007,6 +1019,7 @@ function drawExplosionTile(g, exp, camX, camY, sheets) {
 }
 
 function drawActor(g, actor, world, camX, camY, sheets, tick) {
+  if (actor.burrowTicks > 0) return;
   if (actor.invisTicks > 0 && actor !== world.player) return;
   const sx = Math.round(actor.px / 10 - camX);
   const sy = Math.round(actor.py / 10 - camY);
@@ -1109,6 +1122,40 @@ function drawActorHpBar(g, actor, camX, camY, sheets) {
   }
 }
 
+function drawInteractCue(g, world, camX, camY, sheets, font, tick) {
+  const p = world.player;
+  const dx = p.dir === 1 ? -1 : p.dir === 3 ? 1 : 0;
+  const dy = p.dir === 2 ? -1 : p.dir === 0 ? 1 : 0;
+  const ftx = p.tx + dx;
+  const fty = p.ty + dy;
+  const frontObs = world.inBounds(ftx, fty) ? world.tiles[ftx][fty].d : null;
+  const wellObs = world.findMultiTileObsAt?.(ftx, fty, (o) => o.isWell);
+  const chestObs = world.findMultiTileObsAt?.(ftx, fty, (o) => o.type === 7);
+  const hasShop = Boolean(chestObs);
+  const hasWell = Boolean(wellObs && wellObs.wellReady && p.hp < p.maxHp);
+  const hasTrigger = world.triggers.some(
+    (tr) => !tr.fired && tr.active && tr.needInteract && (
+      (ftx >= tr.tx && ftx < tr.tx + tr.w && fty >= tr.ty && fty < tr.ty + tr.h) ||
+      (p.tx >= tr.tx && p.tx < tr.tx + tr.w && p.ty >= tr.ty && p.ty < tr.ty + tr.h)
+    )
+  );
+  const hasHarvest = (!frontObs || frontObs.removed || frontObs.type === -1) && world.pickups.some(
+    (pk) => !pk.removed && pk.tx === ftx && pk.ty === fty &&
+      (pk.type === 4 || pk.type === 7 || pk.type === 10)
+  );
+  if (!hasShop && !hasWell && !hasTrigger && !hasHarvest) return;
+
+  const ix = Math.round(ftx * 30 + 15 - camX);
+  const iy = Math.round(fty * 30 - 6 - Math.round(Math.sin(tick * 0.35) * 2) - camY);
+  if (sheets.menuPointerKey) {
+    sheets.menuPointerKey.b = Math.floor(tick / 6) % sheets.menuPointerKey.h;
+    sheets.menuPointerKey.setPos(ix - (sheets.menuPointerKey.d >> 1), iy - sheets.menuPointerKey.e);
+    sheets.menuPointerKey.draw(g);
+  }
+  const label = hasShop ? '[0] Cửa hàng' : hasWell ? '[0] Hồi máu' : hasHarvest ? '[0] Thu hoạch' : '[0] Kích hoạt';
+  font.drawText(g, label, VIEW_W / 2, VIEW_H - 36, VIEW_W - 12, 2, 2);
+}
+
 function drawOffscreenIndicators(g, world, camX, camY, sheets, tick) {
   const arrows = sheets.charArrows;
   if (!arrows) return;
@@ -1121,6 +1168,16 @@ function drawOffscreenIndicators(g, world, camX, camY, sheets, tick) {
     const cy = Math.max(2, Math.min(VIEW_H - arrows.e - 2, ay - (arrows.e >> 1)));
     arrows.b = a.team === 0 ? 7 : 2;
     arrows.setPos(cx, cy);
+    arrows.draw(g);
+  }
+  if (world.objective && arrows) {
+    const ox = Math.round(world.objective.x * 30 + 15 - camX);
+    const oy = Math.round(world.objective.y * 30 + 15 - camY);
+    arrows.b = tick % 8 < 4 ? 12 : 13;
+    arrows.setPos(
+      Math.max(2, Math.min(VIEW_W - arrows.d - 2, ox - (arrows.d >> 1))),
+      Math.max(2, Math.min(VIEW_H - arrows.e - 2, oy - (arrows.e >> 1)))
+    );
     arrows.draw(g);
   }
   if (world.mode === 2 && world.flags) {
