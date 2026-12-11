@@ -5,7 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseMapBinary } from '../pipyaki-loader.js';
-import { calcMaxHp, calcWeaponDamage, getWeaponRadius, PipyakiWorld } from '../pipyaki-sim.js';
+import {
+  calcMaxHp,
+  calcWeaponDamage,
+  getBrickStunTicks,
+  getMissionBonusPercent,
+  getWeaponCooldownTicks,
+  getWeaponRadius,
+  PipyakiWorld,
+} from '../pipyaki-sim.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = path.resolve(__dirname, '../assets');
@@ -350,4 +358,166 @@ test('verifies collision parity: capsules, cannons, dashing, road speed, type=7 
   const map1 = parseMapBinary(fs.readFileSync(path.join(ASSETS_DIR, 'maps/campaign/map1.map')), { campaignIndex: 1 });
   const w1 = new PipyakiWorld(map1, { isCampaign: true, weatherEnabled: false });
   assert.ok(w1.camX >= 15 && w1.camY >= 15, `map1 camera must respect Ae=15 inset (got ${w1.camX}, ${w1.camY})`);
+});
+
+test('verifies all 11 skills (mb.java), Carrot overheal, Mission Bonus & buildStats parity', () => {
+  let endStats = null;
+  const world = new PipyakiWorld(createOpenTestMap(15, 15, {
+    spawners: [
+      { tx: 2, ty: 2, charType: 0, quota: 0, maxAlive: 0, respawnSec: 0, minRange: 0, team: 0, inactive: false, skill: 0, rush: false, hasCapsule: false },
+      { tx: 10, ty: 10, charType: 1, quota: 3, maxAlive: 0, respawnSec: 1, minRange: 0, team: 3, inactive: true, skill: 1, rush: false, hasCapsule: false },
+    ],
+  }), {
+    isCampaign: true,
+    weatherEnabled: false,
+    campaignSave: {
+      weapons: [50, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+      items: [2, 1, 1, 1, 2, 3],
+      skills: [2, 3, 2, 1, 2, 2, 2, 1, 1, 1, 1],
+      coins: 100,
+    },
+    onCampaignEnd: (_won, stats) => { endStats = stats; },
+  });
+
+  // Skill[0] HP, Skill[3..7] weapon cooldown scaling (q.java:1831), Brick 2x campaign stun (hb.java:719)
+  assert.equal(world.player.maxHp, 150);
+  assert.equal(getWeaponCooldownTicks(2, world.player), 18);
+  assert.equal(getWeaponCooldownTicks(3, world.player), 18);
+  assert.equal(getWeaponCooldownTicks(5, world.player), 48);
+  assert.equal(getWeaponCooldownTicks(7, world.player), 42);
+  assert.equal(getWeaponCooldownTicks(9, world.player), 40);
+  assert.equal(getBrickStunTicks(world.player, true), 18 * 25);
+  assert.equal(getBrickStunTicks(world.player, false), 9 * 25);
+
+  // Carrot (item 4) overheals up to maxHp + 90 (q.java:2391)
+  world.player.hp = 60;
+  assert.equal(world.useSupportItem(world.player, 4), true);
+  assert.equal(world.player.hp, world.player.maxHp + 90);
+
+  // Inactive enemy spawners prevent premature campaign auto-win (fb.java:1390-1397)
+  assert.equal(world.totalEnemies, 3);
+  for (let t = 0; t < 90; t++) world.step({ moveDir: -1 });
+  assert.equal(world.finished, false, 'Campaign must NOT auto-win while inactive enemy spawners remain');
+
+  // Skill[1] mission coin bonus (fb.java:1550, 4852): level 3 -> 40%
+  assert.equal(getMissionBonusPercent(world.player), 40);
+  world.coinsEarned = 50;
+  const coinsBefore = world.player.coins;
+  world.finishCampaignVictory();
+  assert.ok(endStats, 'finishCampaignVictory must emit stats');
+  assert.equal(endStats.totalEnemies, 3);
+  assert.equal(endStats.bonusPercent, 40);
+  assert.equal(endStats.bonusCoins, 20);
+  assert.equal(world.player.coins, coinsBefore + 20);
+  assert.equal(typeof endStats.secretsFound, 'number');
+  assert.equal(typeof endStats.secretsTotal, 'number');
+});
+
+test('verifies Arena spawns, Arena box.png shop, Loot Bag drops & endless bouncing traps', () => {
+  // 1. CTF team spawns come from charType=0 spawners (NOT flag bases) & box.png opens shop in Arena!
+  let arenaShopOpened = false;
+  const ctfMap = parseMapBinary(fs.readFileSync(path.join(ASSETS_DIR, 'maps/ctf_headphones.map')));
+  const wCtf = new PipyakiWorld(ctfMap, {
+    isCampaign: false,
+    mode: 2,
+    botCount: 3,
+    weatherEnabled: false,
+    onOpenShop: () => { arenaShopOpened = true; },
+  });
+  for (const a of wCtf.actors) {
+    assert.ok(wCtf.isWalkable(a.tx, a.ty), `Arena actor ${a.id} must spawn on walkable tile`);
+    for (const f of wCtf.flags) {
+      assert.notEqual(`${a.tx},${a.ty}`, `${f.homeTx},${f.homeTy}`, 'Arena actor must NOT spawn on top of CTF flag base');
+    }
+  }
+  const arenaBox = wCtf.obstacles.find((o) => o.isCrateEnd);
+  assert.ok(arenaBox, 'ctf_headphones must contain type=7 box chest');
+  wCtf.player.tx = arenaBox.tx;
+  wCtf.player.ty = arenaBox.ty + 1;
+  wCtf.player.px = (wCtf.player.tx * 30 + 15) * 10;
+  wCtf.player.py = (wCtf.player.ty * 30 + 15) * 10;
+  wCtf.player.dir = 2;
+  assert.equal(wCtf.canInteractAhead(wCtf.player), true, 'canInteractAhead must allow box.png shop in Arena');
+  wCtf.step({ moveDir: -1, interact: true });
+  assert.equal(arenaShopOpened, true, 'Pressing 0 at box.png in Arena must trigger onOpenShop');
+
+  // 2. Killing an Arena bot drops a Loot Bag (type=16) with weapon ammo (q.java:775-798)
+  const victim = wCtf.actors.find((a) => a !== wCtf.player);
+  victim.weapons[0] = 20;
+  wCtf.damageActor(victim, 9999, wCtf.player.id, 0);
+  const bag = wCtf.pickups.find((pk) => !pk.removed && pk.type === 16 && pk.tx === victim.tx && pk.ty === victim.ty);
+  assert.ok(bag, 'Defeated Arena participant must drop Loot Bag (type=16)');
+  const beforeAmmo = wCtf.player.weapons[bag.bagWeapon];
+  assert.equal(wCtf.collectPickup(wCtf.player, bag, false), true);
+  assert.equal(wCtf.player.weapons[bag.bagWeapon], beforeAmmo + bag.bagAmmo);
+
+  // 3. map19.map map-placed rubber melons (trapKind 3..6) launch and bounce endlessly without detonating (hb.java:1133-1175)
+  const map19 = parseMapBinary(fs.readFileSync(path.join(ASSETS_DIR, 'maps/campaign/map19.map')), { campaignIndex: 19 });
+  const w19 = new PipyakiWorld(map19, { isCampaign: true, weatherEnabled: false });
+  const traps = w19.bombs.filter((b) => b.kind === 5 && b.launchedTrap);
+  assert.ok(traps.length >= 2, 'map19 must have launched rubber melon traps (trapKind 3 & 6)');
+  assert.ok(traps.every((b) => b.bouncesLeft < 0 && (b.vx !== 0 || b.vy !== 0)), 'All launched rubber traps must move and bounce endlessly');
+  for (let t = 0; t < 40; t++) w19.step({ moveDir: -1 });
+  assert.ok(traps.every((b) => !b.removed), 'Map-placed rubber traps must keep bouncing off walls without self-detonating');
+});
+
+test('verifies enemy archetypes, hazards (-1..-3), emitters (r.java), sticky self-immunity & filter=7 triggers', () => {
+  // 1. Archetype weapons (y.java:160-191), hazards (-1..-3 persistent instakill), sticky self-immunity (p.java:559)
+  const map = createOpenTestMap(15, 15, {
+    obstacles: [
+      { tx: 10, ty: 3, type: 6, frame: 0, extra: 0 }, // Easter egg statue (j.C)
+    ],
+    hazards: [{ hazardType: -1, tx: 4, ty: 4 }],
+    emitters: [
+      { tx: 6, ty: 6, params: [0, 0, 0, 1, 0] }, // active emitter (params[3]=1)
+      { tx: 8, ty: 6, params: [0, 0, 0, 0, 0] }, // paused emitter (params[3]=0)
+    ],
+    triggers: [
+      // Inactive filter=7 trigger activated by trigger 0 at (2, 7)
+      { tx: 2, ty: 7, action: 1, p: [1, 1, 1, 0, 3, 7, 1, 0, 1, 0, 0, -1, -1, 0, 0] },
+      { tx: 3, ty: 7, action: 5, p: [5, 1, 1, 7, 12, 12, 1, 0, 0, 0, 0, -1, -1, 0, 0] },
+    ],
+  });
+  const w = new PipyakiWorld(map, { isCampaign: true, weatherEnabled: false });
+
+  const bombaka = w.spawnActor({ charType: 1, team: 1, tx: 11, ty: 11, isBot: true });
+  const miner = w.spawnActor({ charType: 7, team: 1, tx: 12, ty: 11, isBot: true });
+  const ally = w.spawnActor({ charType: 0, team: 2, tx: 7, ty: 8, isBot: true });
+  assert.equal(bombaka.primaryWeapon, 12, 'Bombaka (charType=1) must use Time Bomb (12)');
+  assert.equal(miner.primaryWeapon, 13, 'Miner (charType=7) must use Trap Mine (13)');
+  assert.equal(w.isAlly(w.player, ally), true, 'Team 2 ally NPC (map5) must be allied with player');
+
+  // Sticky Melon (3) never damages own thrower
+  const hpBefore = w.player.hp;
+  const sticky = w.spawnBomb(3, w.player.tx, w.player.ty, w.player);
+  w.detonateBomb(sticky);
+  assert.equal(w.player.hp, hpBefore, 'Sticky Melon (3) must NOT damage its thrower (p.java:559)');
+
+  // Persistent hazard (-1) kills victim without detonating or disappearing (hb.java:619-630)
+  const hazard = w.bombs.find((b) => b.kind === -1);
+  const victim = w.spawnActor({ charType: 1, team: 1, tx: 4, ty: 4, isBot: false });
+  w.step({ moveDir: -1 });
+  assert.equal(victim.dead, true, 'Hazard (-1) must instant-kill actor stepping on it');
+  assert.equal(hazard.removed, false, 'Hazard (-1) must remain persistent after killing actor');
+
+  // type===6 Easter egg shows floating text instead of auto-winning (j.java:437-440)
+  w.player.tx = 10; w.player.ty = 4;
+  w.player.px = (10 * 30 + 15) * 10; w.player.py = (4 * 30 + 15) * 10;
+  w.player.dir = 2;
+  w.step({ moveDir: -1, interact: true });
+  assert.equal(w.finished, false, 'Interacting with type=6 statue must NOT auto-win level');
+  assert.ok(w.floatingTexts.some((ft) => ft.text.includes('Use the Force')), 'type=6 statue must show Yoda quote');
+
+  // Active emitter produces smoke particles while paused emitter does not
+  assert.equal(w.emitters[0].active, true);
+  assert.equal(w.emitters[1].active, false);
+  for (let t = 0; t < 15; t++) w.step({ moveDir: -1 });
+  assert.ok(w.particles.length > 0, 'Active emitter must spawn smoke particles');
+
+  // Chain-activated targetFilter=7 trigger fires once activated (v.java:106-109)
+  w.player.tx = 2; w.player.ty = 7;
+  w.player.px = (2 * 30 + 15) * 10; w.player.py = (7 * 30 + 15) * 10;
+  w.step({ moveDir: -1 });
+  w.step({ moveDir: -1 });
+  assert.deepEqual(w.objective, { x: 12, y: 12, kind: 0 }, 'Chain-activated filter=7 trigger must fire automatically');
 });

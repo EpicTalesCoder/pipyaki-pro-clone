@@ -53,21 +53,22 @@ export const SKILL_COUNT = 11;
 export const WEAPON_SHOP_ORDER = [1, 4, 3, 6, 5, 8, 7, 2, 9, 12, 0, 13, 11, 10];
 export const WEAPON_PRICES = [10, 20, 20, 15, 25, 30, 45, 30, 45, 40, 15, 30, 10, 25];
 export const WEAPON_BATCH = new Array(14).fill(5);
-export const WEAPON_START_CAMPAIGN = [50, 0, 20, 20, 0, 15, 0, 10, 0, 2, 3, 3, 0, 2];
+export const WEAPON_START_CAMPAIGN = [50, 0, 20, 20, 0, 15, 0, 10, 0, 2, 3, 3, 0, 2]; // hb.g (hb.java:1527-1540)
+export const WEAPON_START_STORY = [50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];        // ab.e() (ab.java:274-283)
 export const WEAPON_ICON_CODES = [
   '^10~', '^36~', '^12~', '^21~', '^38~', '^13~', '^37~', '^34~', '^30~', '^15~', '^14~', '^11~', '^32~', '^35~',
 ];
-// Port of gb.java menu/weapons.png frame indices (frame = g() - 3 in menu/weapons.png 44x44)
-export const WEAPON_SPRITE_FRAME = [
-  10 - 3, // 0: normal green melon -> ico 10 -> frame 7 (verify via gb.g())
-  21 - 3, // actually let's map direct frame offsets from weapons.png!
-];
+// Port of gb.java:426, 780-795 — menu/weapons.png (44x44, 24 frames): frame = (id + 1) + 4 - 3 = id + 2
+export const WEAPON_SPRITE_FRAME = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+export const ITEM_SPRITE_FRAME = [16, 17, 18, 19, 20, 21];
 
+export const ITEM_SHOP_ORDER = [2, 1, 0, 4, 5, 3]; // hb.java:1513-1524
 export const ITEM_PRICES = [15, 30, 50, 25, 30, 30];
 export const ITEM_BATCH = [1, 1, 1, 1, 1, 1];
-export const ITEM_START_CAMPAIGN = [5, 1, 0, 0, 0, 0];
+export const ITEM_START_CAMPAIGN = [5, 1, 0, 0, 0, 0]; // hb.h (hb.java:1541-1545)
+export const ITEM_START_STORY = [0, 0, 0, 0, 0, 3];    // ab.e() (ab.java:298-307)
 export const ITEM_ICON_CODES = ['^22~', '^29~', '^28~', '^31~', '^23~', '^43~'];
-export const ITEM_MAX_CARRY = [-1, 3, 3, 3, 5, 9]; // q.java ec[] caps (safe defaults)
+export const ITEM_MAX_CARRY = [-1, -1, -1, -1, -1, -1]; // q.java:4041 ec[] (-1 = unlimited)
 
 // Port of mb.java:1-13 — Passive skill upgrades (0..10)
 export const SKILL_SPRITE_ICO = [25, 26, 5, 7, 8, 10, 12, 14, 16, 20, 21]; // mb.b
@@ -131,6 +132,7 @@ export const SPRITE_SHEET_SPECS = {
   iconsVibro: { path: 'menu/icons_vibro.png', w: 10, h: 10 },
   iconsVolDot: { path: 'menu/icons_vol-dot.png', w: 5, h: 5 },
   iconsVolOff: { path: 'menu/icons_vol-off.png', w: 11, h: 11 },
+  iconsGraphic: { path: 'menu/icons_graphic.png', w: 23, h: 20 },
   iconsTs: { path: 'menu/icons_ts.png', w: 48, h: 48 },
   menuLoading: { path: 'menu/loading.png', w: 34, h: 34 },
   menuPointerKey: { path: 'menu/pointer_key.png', w: 20, h: 20 },

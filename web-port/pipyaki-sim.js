@@ -3,7 +3,7 @@
  * Complete 1:1 Fixed-Timestep (25 Hz / 40ms) Simulation Engine for Pipyaki Pro.
  */
 
-import { ITEM_START_CAMPAIGN, WEAPON_ICON_CODES, WEAPON_START_CAMPAIGN } from './pipyaki-loader.js';
+import { ITEM_ICON_CODES, ITEM_START_CAMPAIGN, WEAPON_ICON_CODES, WEAPON_START_CAMPAIGN } from './pipyaki-loader.js';
 
 const DIR_DX = [0, -1, 0, 1]; // ab.gb: 0=down, 1=left, 2=up, 3=right
 const DIR_DY = [1, 0, -1, 0]; // ab.hb
@@ -91,28 +91,41 @@ export function getWeaponRadius(weaponId, isKicked = false) {
   }
 }
 
-export function getWeaponCooldownTicks(weaponId) {
+/**
+ * Port of q.java:1831 — Skill-scaled weapon cooldown ticks (25 Hz).
+ */
+export function getWeaponCooldownTicks(weaponId, owner = null) {
+  const sk = owner?.skills || [];
   switch (weaponId) {
-    case 2: return 10;
+    case 2: return Math.max(4, 30 - 12 * (sk[3] || 0));
     case 3:
-    case 4: return 12;
+    case 4: return Math.max(6, 30 - 6 * (sk[4] || 0));
     case 5:
-    case 6: return 12;
+    case 6: return Math.max(12, 80 - 16 * (sk[5] || 0));
     case 7:
-    case 8:
-    case 9: return 14;
-    default: return 3; // q.java:2253 placed bombs/traps have near-zero cooldown
+    case 8: return Math.max(12, 60 - 9 * (sk[6] || 0));
+    case 9: return Math.max(12, 80 - 40 * (sk[7] || 0));
+    default: return 2; // q.java:1831 placed bombs/traps have near-zero cooldown
   }
 }
 
-export function getBrickStunTicks(owner) {
+export function getBrickStunTicks(owner, isCampaign = false) {
   const sk = owner?.skills || [];
-  return (6 + 3 * (sk[3] || 0)) * 25;
+  const baseSec = 6 + 3 * (sk[3] || 0); // q.java:4014
+  return (isCampaign ? baseSec * 2 : baseSec) * 25; // hb.java:717-720
 }
 
 export function getRakeStunTicks(owner) {
   const sk = owner?.skills || [];
   return (2 + 2 * (sk[8] || 0)) * 25;
+}
+
+/**
+ * Port of fb.java:4851-4853 — Skill #1 (ac[1]) mission coin bonus percentage.
+ */
+export function getMissionBonusPercent(actor) {
+  const sk1 = actor?.skills?.[1] || 0;
+  return sk1 * 10 + 10;
 }
 
 export class PipyakiWorld {
@@ -184,8 +197,17 @@ export class PipyakiWorld {
       aliveIds: [],
       cooldown: 0,
       capsuleFrame: 0,
+      capsuleAnim: null,
       hasFiredFirst: false,
     }));
+
+    // Port of sb.java:56-58, fb.java:1390-1397 — Total campaign enemies across ALL enemy spawners (active & inactive)
+    this.totalEnemies = this.spawners.reduce((sum, sp) => {
+      if (sp.team !== 0 && sp.team !== 2 && sp.charType !== 0 && sp.quota > 0) {
+        return sum + sp.quota;
+      }
+      return sum;
+    }, 0);
 
     // Port of k.java:338-343: Spider capsule spawners (charType === 9) place solid blockers on empty tiles
     for (const sp of this.spawners) {
@@ -205,10 +227,18 @@ export class PipyakiWorld {
     this.particles = [];
     this.floatingTexts = [];
     this.killfeed = [];
+    // Port of k.java:388-404 & r.java:53-101: params[3] === 0 means r.A = true (paused/inactive)
     this.emitters = (parsedMap.emitters || []).map((em, i) => ({
       id: i,
       ...em,
-      active: (em.params?.[3] ?? 0) === 0,
+      kind: em.params?.[0] ?? 0,
+      offX: em.params?.[1] ?? 0,
+      offY: em.params?.[2] ?? 0,
+      active: (em.params?.[3] ?? 1) !== 0,
+      interval: (em.params?.[0] ?? 0) === 0 ? 10 : 5,
+      timer: 1,
+      ttl: (em.params?.[4] ?? 0) > 0 ? em.params[4] * 25 : -1,
+      removed: false,
     }));
     // Port of v.java:29-98 trigger fields from k.java:385 params[0..14]
     this.triggers = parsedMap.triggers.map((t, i) => {
@@ -390,7 +420,10 @@ export class PipyakiWorld {
     const botCount = Math.max(0, Math.min(3, opts.botCount ?? (4 - humans.length)));
     const totalCount = Math.min(4, humans.length + botCount);
 
-    const spawns = this.findArenaSpawns(totalCount);
+    const team0Spawns = this.isTeamMode ? this.findArenaSpawns(totalCount, 0) : null;
+    const team1Spawns = this.isTeamMode ? this.findArenaSpawns(totalCount, 1) : null;
+    const dmSpawns = !this.isTeamMode ? this.findArenaSpawns(totalCount, -1) : null;
+    const teamCursor = [0, 0];
     const botNames = ['Bomba', 'Kaka', 'Yaki', 'Toto'];
 
     for (let i = 0; i < totalCount; i++) {
@@ -401,7 +434,13 @@ export class PipyakiWorld {
         team: this.isTeamMode ? (i % 2) : i,
       };
       const team = this.isTeamMode ? (cfg.team % 2) : i;
-      const sp = spawns[i % spawns.length];
+      let sp;
+      if (this.isTeamMode) {
+        const pool = team === 0 ? team0Spawns : team1Spawns;
+        sp = pool[teamCursor[team]++ % pool.length];
+      } else {
+        sp = dmSpawns[i % dmSpawns.length];
+      }
       const actor = this.spawnActor({
         id: cfg.id || (i + 1),
         charType: 0,
@@ -409,8 +448,8 @@ export class PipyakiWorld {
         tx: sp.tx,
         ty: sp.ty,
         name: cfg.name,
-        weapons: [...(save?.weapons || [20, 2, 5, 5, 0, 5, 0, 3, 0, 1, 2, 1, 0, 1])],
-        items: [...(save?.items || [2, 1, 0, 0, 0, 0])],
+        weapons: [...(save?.weapons || WEAPON_START_CAMPAIGN)],
+        items: [...(save?.items || ITEM_START_CAMPAIGN)],
         skills: [...(save?.skills || new Array(11).fill(0))],
         coins: save?.coins ?? 250,
         primaryWeapon: save?.primary ?? 0,
@@ -426,10 +465,18 @@ export class PipyakiWorld {
     this.nextActorId = totalCount + 10;
   }
 
-  findArenaSpawns(needed) {
+  /**
+   * Port of fb.java:1355-1388 & sb.java:42-52 — Arena spawns come from charType=0 spawners (team 0: params[5]=0, team 1: params[5]=3).
+   */
+  findArenaSpawns(needed, team = -1) {
     const pts = [];
-    for (const m of this.markers) {
-      if (m.kind === 4 || m.kind === 5) pts.push({ tx: m.tx, ty: m.ty });
+    const char0 = this.spawners.filter((sp) => sp.charType === 0 && this.isWalkable(sp.tx, sp.ty));
+    if (team === 0 || team === 1) {
+      const matching = char0.filter((sp) => (team === 0 ? (sp.team === 0 || sp.team === 2) : sp.team === 3));
+      for (const sp of matching) pts.push({ tx: sp.tx, ty: sp.ty });
+    }
+    if (pts.length === 0) {
+      for (const sp of char0) pts.push({ tx: sp.tx, ty: sp.ty });
     }
     if (pts.length >= needed) return pts;
     const candidates = [
@@ -503,8 +550,9 @@ export class PipyakiWorld {
       hasCrown: type === 4 && extra > 0,
       tallFront: type === 2,
       isWell: type === 5,
-      isRocket: type === 6,
-      isCrateEnd: type === 7,
+      isEasterEgg: type === 6, // j.java:92-94, 437-440 ("Use the Force, Pipyaka! :)")
+      isRocket: false,
+      isCrateEnd: type === 7,  // j.java:95-98, 441-443 (box.png Workshop chest)
       wellReady: true,
       wellCooldown: 0,
       bailFrame: 4,
@@ -611,10 +659,10 @@ export class PipyakiWorld {
     const wellObs = this.findFacingObstacleKind(ftx, fty, 'isWell');
     if (wellObs && wellObs.wellReady && actor.charType === 0 && actor.hp < actor.maxHp) return true;
 
-    if (actor === this.player && this.isCampaign) {
+    if (actor === this.player) {
+      // j.java:441-443: box.png (type===7) Workshop chest works in both Campaign AND Arena/Skirmish
       if (this.findFacingObstacleKind(ftx, fty, 'isCrateEnd')) return true;
-      const frontObs = this.inBounds(ftx, fty) ? this.tiles[ftx][fty].d : null;
-      if (frontObs && !frontObs.removed && frontObs.isRocket) return true;
+      if (this.findFacingObstacleKind(ftx, fty, 'isEasterEgg')) return true;
     }
 
     const frontObs = this.inBounds(ftx, fty) ? this.tiles[ftx][fty].d : null;
@@ -671,20 +719,13 @@ export class PipyakiWorld {
   }
 
   spawnKind1Trap(trapKind, tx, ty) {
-    // Port of k.b() (k.java:1464-1495): 0=rake(11), 1=banana(10), 2=mine(13), 3..6=rubber melon(5)
+    // Port of k.b() (k.java:564-590): 0=rake(11), 1=banana(10), 2=mine(13), 3..6=rubber melon(5) dir=(trapKind-3)
     if (trapKind === 0) return this.spawnBomb(11, tx, ty, null);
     if (trapKind === 1) return this.spawnBomb(10, tx, ty, null);
     if (trapKind === 2) return this.spawnBomb(13, tx, ty, null);
     if (trapKind >= 3 && trapKind <= 6) {
-      const b = this.spawnBomb(5, tx, ty, null, trapKind > 3 ? trapKind - 3 : null, { launchedTrap: true });
-      if (trapKind === 3) {
-        b.vx = 0;
-        b.vy = 0;
-        b.vz = 0;
-        b.pz = 0;
-        b.airborne = false;
-      }
-      return b;
+      const dir = trapKind - 3; // 3->0(down), 4->1(left), 5->2(up), 6->3(right)
+      return this.spawnBomb(5, tx, ty, null, dir, { launchedTrap: true });
     }
     return null;
   }
@@ -749,14 +790,19 @@ export class PipyakiWorld {
       spawnerId: cfg.spawnerId ?? -1,
       isPlayerOrBot: !!cfg.isPlayerOrBot,
     };
+    // Port of y.java:160-191 — Exact archetype primary weapons
     if (actor.charType !== 0) {
       actor.weapons = new Array(14).fill(-1);
-      if (actor.charType === 5) actor.primaryWeapon = 12; // kamikaze bomb
-      else if (actor.charType === 6) actor.primaryWeapon = -6; // rocketman
-      else if (actor.charType === 8) actor.primaryWeapon = -1; // burrower (y.java:527 q.a)
-      else if (actor.charType === 3) actor.primaryWeapon = -4; // snail spit
-      else if (actor.charType === 4) actor.primaryWeapon = -5; // cannon
-      else actor.primaryWeapon = 0; // bombaka/slonyaka melon
+      if (actor.charType === 1) actor.primaryWeapon = 12;      // Bombaka: Time Bomb (y.java:163)
+      else if (actor.charType === 5) actor.primaryWeapon = 12; // Kamikaze bomb
+      else if (actor.charType === 6) actor.primaryWeapon = -6; // Rocketman homing rocket
+      else if (actor.charType === 7) actor.primaryWeapon = 13; // Miner: Trap Mine (y.java:184)
+      else if (actor.charType === 8) actor.primaryWeapon = -1; // Burrower (y.java:527)
+      else if (actor.charType === 3) actor.primaryWeapon = -4; // Snail/Ulityaka spit
+      else if (actor.charType === 4) actor.primaryWeapon = -5; // Cannon core
+      else actor.primaryWeapon = 0;                            // Slonyaka / default
+    } else if (actor.isBot && cfg.primaryWeapon === undefined) {
+      actor.primaryWeapon = actor.botSkill >= 6 ? 1 : 0; // y.java:167-170
     }
     this.actors.push(actor);
     return actor;
@@ -834,7 +880,8 @@ export class PipyakiWorld {
       const spd = kind === 6 ? 60 : 50;
       pz = 120; vz = 40; vx = DIR_DX[dir] * spd; vy = DIR_DY[dir] * spd;
       bouncePct = 100; frictionPct = 0; airborne = true;
-      bouncesLeft = 5;
+      // Map-placed rubber melons (owner==null, launchedTrap) bounce endlessly (hb.java:1133-1175)
+      bouncesLeft = opts.launchedTrap && !owner ? -1 : 5;
       usesLeft = kind === 6 ? 2 : 1;
     } else if (kind === 7 || kind === 8) {
       // High-arc pineapple flies over walls (hb.java:217-261: M=true, D=false, max 8 tiles)
@@ -879,7 +926,8 @@ export class PipyakiWorld {
       damage: calcWeaponDamage(owner, kind, this.isCampaign, owner === this.player, this.themeLevel),
       radius: getWeaponRadius(kind, false),
       fuse,
-      armed: !isTrap && !opts.requireExit,
+      // hb.java:80, 284-286, 296-298, 334-336: map-placed traps/hazards (owner==null) start armed immediately!
+      armed: (!isTrap || !owner) && !opts.requireExit,
       ownerCleared: !owner,
       flying: kind === -6 || kind === 7 || kind === 8 || kind === 2 || kind === 3 || kind === 4 || kind === 5 || kind === 6 || kind === 9 || kind === -5 || kind === -4,
       airborne,
@@ -901,6 +949,7 @@ export class PipyakiWorld {
       reaimCharges,
       usesLeft,
       targetActorId,
+      launchedTrap: Boolean(opts.launchedTrap),
       frame: 0,
       removed: false,
     };
@@ -927,10 +976,10 @@ export class PipyakiWorld {
       if (this.killfeed[i].ttl <= 0) this.killfeed.splice(i, 1);
     }
 
-    // 2. Update Obstacles (Well recharge & crate shake)
+    // 2. Update Obstacles (Well recharge in Arena/MP per j.java:171 & crate shake)
     for (const obs of this.obstacles) {
       if (obs.removed) continue;
-      if (obs.isWell && !obs.wellReady) {
+      if (obs.isWell && !obs.wellReady && !this.isCampaign) {
         obs.wellCooldown--;
         if (obs.wellCooldown <= 0) {
           obs.wellReady = true;
@@ -1002,6 +1051,9 @@ export class PipyakiWorld {
       pt.frame = Math.floor((pt.ticks / pt.maxTicks) * pt.frames);
       if (pt.ticks >= pt.maxTicks) this.particles.splice(i, 1);
     }
+
+    // 9b. Step Map Particle Emitters (r.java:53-101, fb.java:3651-3663)
+    this.stepEmitters();
 
     // 10. Campaign Spawners & Triggers
     if (this.isCampaign && !this.finished) {
@@ -1108,13 +1160,23 @@ export class PipyakiWorld {
     }
 
     const frontObs = this.inBounds(ftx, fty) ? this.tiles[ftx][fty].d : null;
-    if (frontObs && !frontObs.removed && frontObs.isRocket && actor === this.player && this.isCampaign) {
-      this.finishCampaignVictory();
+    // j.java:437-440: type === 6 Easter Egg statue ("Use the Force, Pipyaka! :)")
+    const eggObs = this.findFacingObstacleKind(ftx, fty, 'isEasterEgg');
+    if (eggObs && actor === this.player) {
+      this.floatingTexts.push({
+        x: eggObs.x + 45,
+        y: eggObs.y + 10,
+        text: 'Use the Force, Pipyaka! :)',
+        rise: 0,
+        ticks: 0,
+        tone: 0,
+      });
       return true;
     }
 
-    // Check 2-tile Shop/Workshop chest (box.png, type === 7 -> j.D = true at (tx,ty) or (tx+1,ty)) (q.java:1591-1599, 1716-1722)
-    if (actor === this.player && this.isCampaign) {
+    // Check 2-tile Shop/Workshop chest (box.png, type === 7 -> j.D = true at (tx,ty) or (tx+1,ty)) (j.java:441-443, q.java:1716-1722)
+    // Works in BOTH Campaign AND Arena/Skirmish!
+    if (actor === this.player) {
       const chest = this.findFacingObstacleKind(ftx, fty, 'isCrateEnd');
       if (chest) {
         this.onOpenShop(actor, chest);
@@ -1180,7 +1242,7 @@ export class PipyakiWorld {
         return false;
       }
       if (count > 0) actor.weapons[weaponId]--;
-      actor.weaponCooldowns[weaponId] = getWeaponCooldownTicks(weaponId);
+      actor.weaponCooldowns[weaponId] = getWeaponCooldownTicks(weaponId, actor);
     }
 
     if (actor === this.player) this.onSfx('throw');
@@ -1222,15 +1284,17 @@ export class PipyakiWorld {
       actor.kaskaTicks = 30 * 25;
       this.onSfx('pickup');
     } else if (itemId === 4) {
-      // Carrot: +90 HP overheal up to 2x maxHp
-      this.healActor(actor, 90, true);
+      // Carrot (q.java:2391): restores/overheals HP up to maxHp + 90
+      const targetCap = actor.maxHp + 90;
+      const gain = Math.max(0, targetCap - actor.hp);
+      if (gain > 0) this.healActor(actor, gain, true, targetCap);
     }
     return true;
   }
 
-  healActor(actor, amount, overheal = false) {
+  healActor(actor, amount, overheal = false, customCap = null) {
     if (actor.dead) return;
-    const cap = overheal ? actor.maxHp * 2 : actor.maxHp;
+    const cap = customCap !== null ? customCap : (overheal ? actor.maxHp + 90 : actor.maxHp);
     const prev = actor.hp;
     actor.hp = Math.min(cap, actor.hp + amount);
     const diff = actor.hp - prev;
@@ -1397,10 +1461,20 @@ export class PipyakiWorld {
       const dx = DIR_DX[actor.dashDir];
       const dy = DIR_DY[actor.dashDir];
       const dashSpd = 90;
-      const nx = actor.px + dx * dashSpd;
-      const ny = actor.py + dy * dashSpd;
+      const nx = dx !== 0 ? actor.px + dx * dashSpd : Math.round(actor.px + Math.sign(centerX - actor.px) * Math.min(Math.abs(centerX - actor.px), dashSpd));
+      const ny = dy !== 0 ? actor.py + dy * dashSpd : Math.round(actor.py + Math.sign(centerY - actor.py) * Math.min(Math.abs(centerY - actor.py), dashSpd));
       const checkTx = Math.floor((nx + dx * 145) / 300);
       const checkTy = Math.floor((ny + dy * 145) / 300);
+
+      // Kick stationary placed bomb encountered mid-dash
+      const dashBomb = this.bombs.find(
+        (b) => !b.removed && b.kickable && !b.kicked && (b.ownerCleared || b.ownerId !== actor.id) &&
+          Math.hypot(nx - b.px, ny - b.py) <= 210
+      );
+      if (dashBomb) {
+        this.kickBomb(dashBomb, actor.dashDir, actor);
+      }
+
       if (this.canActorEnterTile(actor, checkTx, checkTy)) {
         actor.px = nx;
         actor.py = ny;
@@ -1467,17 +1541,37 @@ export class PipyakiWorld {
           actor.py = Math.round(actor.py + Math.sign(centerY - actor.py) * Math.min(Math.abs(centerY - actor.py), spd));
           nudged = true;
         }
-        // Check interactive Well / Rocket bump (j.java:418-445 — box.png shop opens via `0` key interact)
+        // Smooth corner-assist: if turning into a corridor just beside a wall corner (<=9px), slide toward the open lane
+        if (!nudged) {
+          if (DIR_DX[moveDir] === 0) {
+            const offX = actor.px - centerX;
+            if (Math.abs(offX) >= 40) {
+              const adjTx = actor.tx + Math.sign(offX);
+              if (this.canActorEnterTile(actor, adjTx, actor.ty) && this.canActorEnterTile(actor, adjTx, checkTy)) {
+                actor.px += Math.sign(offX) * spd;
+                actor.tx = Math.floor(actor.px / 300);
+                nudged = true;
+              }
+            }
+          } else {
+            const offY = actor.py - centerY;
+            if (Math.abs(offY) >= 40) {
+              const adjTy = actor.ty + Math.sign(offY);
+              if (this.canActorEnterTile(actor, actor.tx, adjTy) && this.canActorEnterTile(actor, checkTx, adjTy)) {
+                actor.py += Math.sign(offY) * spd;
+                actor.ty = Math.floor(actor.py / 300);
+                nudged = true;
+              }
+            }
+          }
+        }
+        // Check interactive Well bump (j.java:418-436)
         const wellObs = this.findFacingObstacleKind(checkTx, checkTy, 'isWell');
         if (wellObs && wellObs.wellReady && actor.charType === 0 && actor.hp < actor.maxHp) {
           this.healActor(actor, actor.maxHp - actor.hp, false);
           wellObs.wellReady = false;
-          wellObs.wellCooldown = 375; // 15s recharge
+          wellObs.wellCooldown = 375; // 15s recharge in Arena/MP
           wellObs.bailFrame = 0;
-        }
-        const obs = this.inBounds(checkTx, checkTy) ? this.tiles[checkTx][checkTy].d : null;
-        if (obs && obs.isRocket && actor === this.player && this.isCampaign) {
-          this.finishCampaignVictory();
         }
         actor.moving = nudged;
       }
@@ -1572,10 +1666,18 @@ export class PipyakiWorld {
     return true;
   }
 
+  isFriendlyTeam(team) {
+    return team === 0 || team === 2;
+  }
+
   isAlly(a, b) {
     if (!a || !b) return false;
     if (a.id === b.id) return !this.friendlyFire;
-    if (this.isCampaign) return a.team === b.team;
+    if (this.isCampaign) {
+      // sb.java:42-52, y.java:554-564: team 0 (player) & team 2 (allied NPC) are friendly; team -1 (neutral snail) only allies with -1
+      if (this.isFriendlyTeam(a.team) && this.isFriendlyTeam(b.team)) return true;
+      return a.team === b.team;
+    }
     if (this.isTeamMode) return a.team === b.team && !this.friendlyFire;
     return false;
   }
@@ -1659,6 +1761,25 @@ export class PipyakiWorld {
       }
 
       if (target === this.player) this.onSfx('death');
+      // Port of q.java:775-798: In Arena/MP, defeated players/bots drop a Loot Bag (type=16) with half of one weapon
+      if (!this.isCampaign && target.isPlayerOrBot && Array.isArray(target.weapons)) {
+        let bestW = -1;
+        let bestAmt = 0;
+        for (let w = 13; w >= 0; w--) {
+          const cnt = target.weapons[w] || 0;
+          if (cnt >= 2 && cnt > bestAmt) {
+            bestW = w;
+            bestAmt = cnt;
+          }
+        }
+        if (bestW !== -1) {
+          const dropAmt = Math.max(1, Math.floor(bestAmt / 2));
+          target.weapons[bestW] -= dropAmt;
+          const bag = this.spawnPickup(16, target.tx, target.ty, false);
+          bag.bagWeapon = bestW;
+          bag.bagAmmo = dropAmt;
+        }
+      }
       if (target.spawnerId >= 0 && this.spawners[target.spawnerId]) {
         const sp = this.spawners[target.spawnerId];
         sp.aliveIds = sp.aliveIds.filter((id) => id !== target.id);
@@ -1675,7 +1796,7 @@ export class PipyakiWorld {
   }
 
   respawnArenaActor(actor) {
-    const spawns = this.findArenaSpawns(4);
+    const spawns = this.findArenaSpawns(4, this.isTeamMode ? actor.team : -1);
     const sp = spawns[Math.floor(Math.random() * spawns.length)];
     actor.dead = false;
     actor.deathTimer = 0;
@@ -1844,7 +1965,24 @@ export class PipyakiWorld {
       // Impact / Bounce / Stick / Detonate reaction by weapon kind (hb.java)
       if (wallHit) {
         if (b.kind === 5 || b.kind === 6) {
-          if (b.bouncesLeft > 0) {
+          // hb.java:1133-1175: Map-placed rubber melons (ownerId===-1, bouncesLeft<0) bounce endlessly, picking open perpendicular lanes
+          if (b.bouncesLeft < 0) {
+            const spd = b.kind === 6 ? 60 : 50;
+            const curDir = Math.abs(b.vx) >= Math.abs(b.vy) ? (b.vx >= 0 ? 3 : 1) : (b.vy >= 0 ? 0 : 2);
+            const leftDir = (curDir + 3) % 4;
+            const rightDir = (curDir + 1) % 4;
+            const revDir = (curDir + 2) % 4;
+            const leftOpen = this.isWalkable(b.tx + DIR_DX[leftDir], b.ty + DIR_DY[leftDir]);
+            const rightOpen = this.isWalkable(b.tx + DIR_DX[rightDir], b.ty + DIR_DY[rightDir]);
+            let nextDir = revDir;
+            if (leftOpen && rightOpen) nextDir = Math.random() < 0.5 ? leftDir : rightDir;
+            else if (leftOpen) nextDir = leftDir;
+            else if (rightOpen) nextDir = rightDir;
+            b.dir = nextDir;
+            b.vx = DIR_DX[nextDir] * spd;
+            b.vy = DIR_DY[nextDir] * spd;
+            this.onSfx('bounce');
+          } else if (b.bouncesLeft > 0) {
             b.bouncesLeft--;
             b.damage += 30; // hb.java:1116
             this.onSfx('bounce');
@@ -1862,6 +2000,20 @@ export class PipyakiWorld {
       }
 
       if (floorBounced) {
+        // hb.java:923-927: Kicked Time Bomb (12) stops dead upon landing
+        if (b.kind === 12 && b.kicked) {
+          b.vx = 0;
+          b.vy = 0;
+          b.vz = 0;
+          b.kicked = false;
+          b.activeHit = false;
+        }
+        // hb.java:1192-1194: Rubber melon (5, 6) keeps bouncing vertically
+        if (b.kind === 5 || b.kind === 6) {
+          b.vz = 35;
+          b.airborne = true;
+          if (b.ownerId !== -1) b.damage += 30; // hb.java:1115-1116
+        }
         if (b.kind === 7 || b.kind === 8 || b.kind === 3 || b.kind === -4 || b.kind === -5 || b.kind === -6 || b.kind === 2) {
           this.detonateBomb(b);
           continue;
@@ -1918,23 +2070,30 @@ export class PipyakiWorld {
           if (a.id !== b.ownerId && ownerObj && this.isAlly(ownerObj, a) && (b.kind <= -4 || b.kind === 9 || b.kind === 2 || b.kind === 10 || b.kind === 11)) continue;
 
           if (Math.hypot(a.px - b.px, a.py - b.py) <= 200) {
-            if (b.kind === 2) {
+            // hb.java:619-630: Environmental pit/water/lava hazards (-1, -2, -3) are persistent instant-kill tiles!
+            if (b.kind === -1 || b.kind === -2 || b.kind === -3) {
+              if (b.kind === -3 && a.jumping?.flying) continue;
+              this.damageActor(a, a.hp + 999, -1, b.kind);
+              break;
+            } else if (b.kind === 2) {
               this.damageActor(a, b.damage, b.ownerId, 2);
-              a.stunTicks = Math.max(a.stunTicks, getBrickStunTicks(ownerObj));
+              a.stunTicks = Math.max(a.stunTicks, getBrickStunTicks(ownerObj, this.isCampaign));
               this.explodeTile(b.tx, b.ty, 'brick', 0, b.ownerId, 2);
               b.removed = true;
               break;
             } else if (b.kind === 10) {
-              // Banana Peel: slip slide 6 tiles + 6 dmg
+              // Banana Peel: Slonyaka Boss (charType===2) is immune (hb.java:667); others slip-slide 6 tiles
+              if (a.charType === 2) continue;
               this.damageActor(a, b.damage, b.ownerId, 10);
               this.startActorJump(a, a.dir, 6, false);
               this.onSfx('jump');
               b.removed = true;
               break;
             } else if (b.kind === 11) {
-              // Rake: stun + whack damage, multi-use (hb.java:282)
+              // Rake: stun + whack damage, multi-use (hb.java:282, 636)
               this.damageActor(a, b.damage, b.ownerId, 11);
               a.stunTicks = Math.max(a.stunTicks, getRakeStunTicks(ownerObj));
+              if (a.charType === 2) b.usesLeft = 0; // hb.java:636 boss breaks rake
               b.usesLeft--;
               b.rearmCooldown = 25;
               if (b.usesLeft <= 0) b.removed = true;
@@ -2091,8 +2250,10 @@ export class PipyakiWorld {
 
     const style = b.kind === 0 || b.kind === 3 || b.kind === 5 ? 'melon' : b.kind === 1 || b.kind === 4 || b.kind === 6 ? 'melonHard' : b.kind === 7 || b.kind === 8 ? 'ananas' : b.kind === 12 || b.kind === 13 ? 'bomb' : 'fire';
 
+    // hb.java:734-744: bombCrater for 12,13,7,8,-6,-5; melonCrater for melons 0,1,3,4,5,6
+    const useBombCrater = b.kind === 12 || b.kind === 13 || b.kind === 7 || b.kind === 8 || b.kind === -6 || b.kind === -5;
     this.decals.push({
-      sheet: b.kind === 12 || b.kind === 13 ? 'bombCrater' : 'melonCrater',
+      sheet: useBombCrater ? 'bombCrater' : 'melonCrater',
       x: b.tx * 30 + 15,
       y: b.ty * 30 + 15,
       frame: 0,
@@ -2113,6 +2274,21 @@ export class PipyakiWorld {
           obs.shakeX = (Math.random() - 0.5) * 4;
           obs.shakeY = (Math.random() - 0.5) * 4;
           this.explodeTile(tx, ty, style, 0, b.ownerId, b.kind);
+          // j.java:365-394: spawn dust/smoke debris clouds on damaged/destroyed walls
+          const puffs = obs.hp <= 0 ? 4 : 2;
+          for (let k = 0; k < puffs; k++) {
+            this.particles.push({
+              sheet: 'cloudBlackMedium',
+              x: tx * 30 + 15 + (Math.random() - 0.5) * 18,
+              y: ty * 30 + 15 + (Math.random() - 0.5) * 18,
+              vx: (Math.random() - 0.5) * 0.6,
+              vy: -0.5 - Math.random() * 0.4,
+              ticks: 0,
+              maxTicks: 14,
+              frames: 6,
+              frame: 0,
+            });
+          }
           if (obs.hp <= 0) {
             obs.removed = true;
             this.tiles[tx][ty].d = null;
@@ -2154,6 +2330,8 @@ export class PipyakiWorld {
     if (dmg > 0) {
       for (const a of this.actors) {
         if (!a.dead && a.tx === tx && a.ty === ty) {
+          // p.java:559: Sticky Melon (3, 4) never damages its own thrower
+          if ((weaponId === 3 || weaponId === 4) && a.id === ownerId) continue;
           this.damageActor(a, dmg, ownerId, weaponId);
         }
       }
@@ -2165,31 +2343,59 @@ export class PipyakiWorld {
     if (pk.type === 2 || pk.type === 3 || pk.type === 12) {
       if (a.berserkTicks > 0 || a.invisTicks > 0 || a.kaskaTicks > 0) return false;
     }
+    let floatText = '';
     if (pk.type === 2) {
       a.berserkTicks = (30 + 15 * (a.skills?.[9] || 0)) * 25;
+      floatText = ITEM_ICON_CODES[1];
     } else if (pk.type === 3) {
       a.invisTicks = (30 + 30 * (a.skills?.[10] || 0)) * 25;
+      floatText = ITEM_ICON_CODES[2];
     } else if (pk.type === 12) {
       a.kaskaTicks = 30 * 25;
+      floatText = ITEM_ICON_CODES[3];
     } else if (pk.type === 4) {
       // s.java:286: Banana gives +1 (+2 more when harvested from bushes_bananas)
-      a.items[0] = (a.items[0] || 0) + 1 + (fromHarvestProp ? 2 : 0);
+      const amt = 1 + (fromHarvestProp ? 2 : 0);
+      a.items[0] = (a.items[0] || 0) + amt;
+      floatText = `+${amt}${ITEM_ICON_CODES[0]}`;
     } else if (pk.type === 10) {
       a.items[4] = (a.items[4] || 0) + 1;
+      floatText = `+1${ITEM_ICON_CODES[4]}`;
     } else if (pk.type === 17) {
       const val = 8 + Math.floor(Math.random() * 7);
       a.coins += val;
-      if (a === this.player) this.coinsEarned += val;
+      if (a === this.player) {
+        this.coinsEarned += val;
+        this.secretsFound++;
+      }
+      floatText = `+${val}^41~`;
     } else if (pk.type === 7) {
       // s.java:317: Brick gives (5..10) * 2 when harvested from telega_bricks
       const amt = (5 + Math.floor(Math.random() * 6)) * (fromHarvestProp ? 2 : 1);
       a.weapons[2] = (a.weapons[2] || 0) + amt;
+      floatText = `+${amt}${WEAPON_ICON_CODES[2]}`;
+    } else if (pk.type === 16) {
+      // s.java:380-387: Dropped Loot Bag (items/bag.png)
+      const wid = pk.bagWeapon ?? 0;
+      const amt = pk.bagAmmo ?? 5;
+      if (wid >= 0 && wid < 14 && a.weapons[wid] >= 0) {
+        a.weapons[wid] += amt;
+        floatText = `+${amt}${WEAPON_ICON_CODES[wid] || ''}`;
+      }
     } else {
-      // Ammo pickup mappings from s.java:291-386
-      const ammoMap = { 5: [9, 3], 8: [5, 8], 9: [3, 12], 11: [0, 10], 13: [7, 8], 14: [12, 12], 15: [13, 8] };
-      const grant = ammoMap[pk.type];
+      // Exact J2ME random ammo pickup ranges (s.java:291-379)
+      const rand = (min, span) => min + Math.floor(Math.random() * span);
+      let grant = null;
+      if (pk.type === 5) grant = [9, rand(1, 5)];
+      else if (pk.type === 8) grant = [5, rand(5, 11)];
+      else if (pk.type === 9) grant = [3, rand(10, 11)];
+      else if (pk.type === 11) grant = [0, rand(8, 7)];
+      else if (pk.type === 13) grant = [7, rand(5, 11)];
+      else if (pk.type === 14) grant = [12, rand(10, 11)];
+      else if (pk.type === 15) grant = [13, rand(5, 11)];
       if (grant) {
         a.weapons[grant[0]] = (a.weapons[grant[0]] || 0) + grant[1];
+        floatText = `+${grant[1]}${WEAPON_ICON_CODES[grant[0]] || ''}`;
       }
     }
     this.setHarvestPropState(pk.tx, pk.ty, pk.type, false);
@@ -2197,6 +2403,16 @@ export class PipyakiWorld {
     pk.respawnTimer = pk.respawn ? 250 : 0;
     if (a === this.player) {
       this.itemsPicked++;
+      if (floatText) {
+        this.floatingTexts.push({
+          x: a.px / 10,
+          y: a.py / 10 - 22,
+          text: floatText,
+          rise: 0,
+          ticks: 0,
+          tone: 2,
+        });
+      }
       this.onSfx('pickup');
     }
     return true;
@@ -2374,15 +2590,20 @@ export class PipyakiWorld {
         actor.dir = aimDir;
         if ((actor.aiAttackCooldown || 0) <= 0) {
           if (actor.charType === 5) {
-            // Kamikaze self-destruct explosion (y.java:512-523, p.b(6, 3))
+            // Kamikaze self-destruct explosion (y.java:512-523, p.b(6, 3, ..., this.d.mc))
             const b = this.spawnBomb(12, actor.tx, actor.ty, actor, aimDir);
             b.radius = 3;
+            b.damage = actor.maxHp;
             this.detonateBomb(b);
             this.damageActor(actor, actor.maxHp + 999, actor.id, 12);
             return;
           } else if (actor.charType === 6) {
             this.fireWeapon(actor, -6, { targetId: target.id });
             actor.aiAttackCooldown = 100;
+          } else if (actor.charType === 7) {
+            // Miner (charType===7, y.java:182-184): lays Trap Mines (13)
+            this.fireWeapon(actor, 13);
+            actor.aiAttackCooldown = 40;
           } else if (actor.charType === 8) {
             actor.burrowTicks = 20;
             actor.burrowTarget = { tx: target.tx, ty: target.ty };
@@ -2398,6 +2619,18 @@ export class PipyakiWorld {
           } else if (actor.charType === 4) {
             this.fireWeapon(actor, -5);
             actor.aiAttackCooldown = 25;
+            // y.java:468-510: Cannon muzzle smoke puff
+            this.particles.push({
+              sheet: 'cloudBlackMedium',
+              x: actor.px / 10 + DIR_DX[aimDir] * 20,
+              y: actor.py / 10 + DIR_DY[aimDir] * 18,
+              vx: DIR_DX[aimDir] * 0.8,
+              vy: DIR_DY[aimDir] * 0.8,
+              ticks: 0,
+              maxTicks: 14,
+              frames: 6,
+              frame: 0,
+            });
           } else {
             this.fireWeapon(actor, actor.primaryWeapon);
             actor.aiAttackCooldown = 35;
@@ -2459,32 +2692,84 @@ export class PipyakiWorld {
     return true;
   }
 
+  /**
+   * Port of r.java:53-101 & k.java:388-404 — Step map smoke/particle emitters.
+   */
+  stepEmitters() {
+    for (const em of this.emitters) {
+      if (em.removed || !em.active) continue;
+      if (em.ttl > 0) {
+        em.ttl--;
+        if (em.ttl <= 0) {
+          em.removed = true;
+          continue;
+        }
+      }
+      em.timer--;
+      if (em.timer <= 0) {
+        em.timer = em.interval || 10;
+        if (this.particles.length < 80) {
+          this.particles.push({
+            sheet: 'cloudBlackMedium',
+            x: em.tx * 30 + 15 + (em.offX || 0),
+            y: em.ty * 30 + 15 + (em.offY || 0),
+            vx: (Math.random() - 0.5) * 0.3,
+            vy: -0.6,
+            ticks: 0,
+            maxTicks: 24,
+            frames: 6,
+            frame: 0,
+          });
+        }
+      }
+    }
+  }
+
   stepSpawners(initialPass) {
     for (const sp of this.spawners) {
+      // Animate Spider Capsule hatch open/close (sb.java:110-112, 155-163)
+      if (sp.hasCapsule && sp.capsuleAnim && this.tickCount % 5 === 0) {
+        if (sp.capsuleAnim === 'open') {
+          sp.capsuleFrame = Math.min(5, sp.capsuleFrame + 1);
+          if (sp.capsuleFrame >= 5) sp.capsuleAnim = null;
+        } else if (sp.capsuleAnim === 'close') {
+          sp.capsuleFrame = Math.max(0, sp.capsuleFrame - 1);
+          if (sp.capsuleFrame <= 0) sp.capsuleAnim = null;
+        }
+      }
       if (sp.inactive || sp.remaining <= 0 || (sp.charType === 0 && sp.team === 0)) continue;
       const activeCount = sp.aliveIds.filter((id) => {
         const a = this.actors.find((x) => x.id === id);
         return a && !a.dead;
       }).length;
-      const maxAlive = sp.maxAlive > 0 ? sp.maxAlive : 1;
+      // Port of sb.java:53-55, 123-138: maxAlive === 0 means unlimited concurrent alive!
+      const maxAlive = sp.maxAlive > 0 ? sp.maxAlive : Infinity;
       if (activeCount >= maxAlive) continue;
       if (!initialPass && sp.cooldown > 0) {
         sp.cooldown--;
         continue;
       }
-      if (sp.hasCapsule && sp.capsuleFrame < 5) {
-        sp.capsuleFrame = Math.min(5, sp.capsuleFrame + 1);
+      if (sp.hasCapsule) {
+        if (!sp.hasFiredFirst) {
+          sp.capsuleFrame = 1;
+          sp.capsuleAnim = 'open';
+        } else if (sp.remaining === 1) {
+          sp.capsuleAnim = 'close';
+        }
       }
+      sp.hasFiredFirst = true;
+      // Port of sb.java:42-52: team 0=player, 1=neutral/hostile(-1), 2=ally(2), 3=enemy(1)
+      const actorTeam = sp.team === 0 ? 0 : sp.team === 2 ? 2 : sp.team === 1 ? -1 : 1;
       const mob = this.spawnActor({
         charType: sp.charType,
-        team: sp.team === 0 ? 0 : sp.team === 2 ? 2 : 1,
+        team: actorTeam,
         tx: sp.tx,
         ty: sp.ty,
         name: `Mob${sp.id}`,
         isBot: true,
         invincible: this.specialCutscene && sp.team === 2,
         botSkill: sp.skill,
-        spawning: !initialPass,
+        spawning: !initialPass && !sp.rush,
         spawnerId: sp.id,
         rush: sp.rush,
       });
@@ -2499,14 +2784,15 @@ export class PipyakiWorld {
 
   matchesTriggerFilter(actor, filter) {
     if (!actor || actor.dead || actor.burrowTicks > 0) return false;
+    // Port of v.java:454-478
     switch (filter) {
       case 0: return actor === this.player;
       case 1: return false; // only via explicit chain/force
       case 2: return true;
-      case 3: return actor.team === 0;
-      case 4: return actor.team !== 0;
-      case 5: return actor.id === 1;
-      case 6: return actor.team !== 0;
+      case 3: return this.isFriendlyTeam(actor.team);
+      case 4: return !this.isFriendlyTeam(actor.team);
+      case 5: return actor.team === 0;
+      case 6: return actor.team === 1;
       default: return false;
     }
   }
@@ -2547,7 +2833,12 @@ export class PipyakiWorld {
         continue;
       }
 
-      if (tr.targetFilter === 1 || tr.targetFilter === 7) continue;
+      if (tr.targetFilter === 1) continue;
+      // Port of v.java:106-109: targetFilter === 7 triggers fire automatically once active (including when activated later by a chain!)
+      if (tr.targetFilter === 7) {
+        this.fireTrigger(tr, this.player || this.cutsceneHero, false);
+        continue;
+      }
 
       if (tr.insideActor) {
         const a = tr.insideActor;
@@ -2569,8 +2860,7 @@ export class PipyakiWorld {
   }
 
   fireTrigger(tr, actor, forceNow = false) {
-    if (tr.fired) return;
-    if (!forceNow && !tr.active) return;
+    if (tr.fired || !tr.active) return; // v.java:150 always requires active
     if (!forceNow && tr.delayTicks > 0) {
       tr.waiting = true;
       tr.timer = tr.delayTicks;
@@ -2607,7 +2897,17 @@ export class PipyakiWorld {
         this.onCampaignEnd(false, this.buildStats());
       }
     } else if (act === 5) {
-      this.objective = { x: hx, y: hy };
+      // Port of v.java:202-265: determine objective pointer icon (0=arrow, 1=fire, 2=interact, 3=wait)
+      let objKind = 0;
+      for (const other of this.triggers) {
+        if (other.fired) continue;
+        if (hx >= other.tx && hx < other.tx + other.w && hy >= other.ty && hy < other.ty + other.h) {
+          if (other.needFire) { objKind = 1; break; }
+          if (other.needInteract) { objKind = 2; break; }
+          if (other.tx === tr.chainX && other.ty === tr.chainY && other.delayTicks > 0) { objKind = 3; break; }
+        }
+      }
+      this.objective = { x: hx, y: hy, kind: objKind };
     } else if (act === 6) {
       this.objective = null;
     } else if (act === 7 || act === 22) {
@@ -2667,6 +2967,10 @@ export class PipyakiWorld {
         actor.dead = true;
         actor.hp = 0;
         actor.deathTimer = 0;
+        if (actor.spawnerId >= 0 && this.spawners[actor.spawnerId]) {
+          const sp = this.spawners[actor.spawnerId];
+          sp.aliveIds = sp.aliveIds.filter((id) => id !== actor.id);
+        }
       }
     } else if (act === 20) {
       if (!tr.infinite && tr.repeats > 1) {
@@ -2723,8 +3027,9 @@ export class PipyakiWorld {
       return;
     }
 
-    const aliveEnemies = this.actors.some((a) => !a.dead && a.team !== 0);
-    const pendingSpawners = this.spawners.some((s) => !s.inactive && s.team !== 0 && s.charType !== 0 && s.remaining > 0);
+    // Port of fb.java:1390-1397, 3999 — Check ALL enemy spawners (active AND inactive!) excluding allies (team 0 / 2)
+    const aliveEnemies = this.actors.some((a) => !a.dead && !this.isFriendlyTeam(a.team));
+    const pendingSpawners = this.spawners.some((s) => !this.isFriendlyTeam(s.team) && s.charType !== 0 && s.remaining > 0);
     if (!aliveEnemies && !pendingSpawners && !this.hasWinTriggerZone()) {
       if (this.campaignWinCountdown < 0) {
         this.campaignWinCountdown = 75; // 3s celebratory clear countdown
@@ -2743,15 +3048,30 @@ export class PipyakiWorld {
   finishCampaignVictory() {
     if (this.finished) return;
     this.finished = true;
+    // Port of fb.java:1550, 4851-4853 — Award Skill #1 mission bonus coins
+    if (this.player) {
+      const bonusPct = getMissionBonusPercent(this.player);
+      const bonusCoins = Math.floor((bonusPct * this.coinsEarned + 50) / 100);
+      this.player.coins += bonusCoins;
+      this._lastBonusPercent = bonusPct;
+      this._lastBonusCoins = bonusCoins;
+    }
     this.onCampaignEnd(true, this.buildStats());
   }
 
   buildStats() {
     const p = this.player;
+    const bonusPercent = this._lastBonusPercent ?? getMissionBonusPercent(p);
+    const bonusCoins = this._lastBonusCoins ?? Math.floor((bonusPercent * this.coinsEarned + 50) / 100);
     return {
       kills: p?.kills ?? 0,
+      totalEnemies: this.totalEnemies,
       itemsPicked: this.itemsPicked,
+      secretsFound: this.secretsFound,
+      secretsTotal: this.secretsTotal,
       coinsEarned: this.coinsEarned,
+      bonusPercent,
+      bonusCoins,
       totalCoins: p?.coins ?? 0,
       elapsedSec: Math.max(1, Math.floor((Date.now() - this.startTimeMs) / 1000)),
       player: p,
@@ -2835,6 +3155,8 @@ export class PipyakiWorld {
       ts: this.teamScores,
       kf: this.killfeed.slice(0, 3).map((k) => k.text),
       obsRm: this.obstacles.filter((o) => o.removed).map((o) => [o.tx, o.ty]),
+      obsFr: this.obstacles.filter((o) => !o.removed && o.destructible && o.hp < o.maxHp).map((o) => [o.tx, o.ty, o.frame, o.hp]),
+      prSub: this.props.filter((p) => p.objType >= 3 && p.objType <= 5).map((p) => [p.tx, p.ty, p.objType, p.objSub]),
       a: this.actors.map((a) => ({
         id: a.id,
         px: Math.round(a.px),
@@ -2850,6 +3172,9 @@ export class PipyakiWorld {
         tm: a.team,
         nm: a.name,
         dd: a.dead ? 1 : 0,
+        sp: a.spawning ? 1 : 0,
+        st: a.stunTicks,
+        ps: a.poisonTicks,
         rt: a.respawnTimer,
         inv: a.invisTicks,
         bsk: a.berserkTicks,
@@ -2888,7 +3213,7 @@ export class PipyakiWorld {
       this.killfeed = snap.kf.map((text) => ({ text, ttl: 40 }));
     }
 
-    // Reconcile destroyed obstacles
+    // Reconcile destroyed & damaged obstacles + harvested props
     if (Array.isArray(snap.obsRm)) {
       for (const [tx, ty] of snap.obsRm) {
         if (this.inBounds(tx, ty) && this.tiles[tx][ty].d) {
@@ -2897,6 +3222,21 @@ export class PipyakiWorld {
         }
       }
       this.rebuildWalkability();
+    }
+    if (Array.isArray(snap.obsFr)) {
+      for (const [tx, ty, frame, hp] of snap.obsFr) {
+        const obs = this.inBounds(tx, ty) ? this.tiles[tx][ty].d : null;
+        if (obs && !obs.removed) {
+          obs.frame = frame;
+          obs.hp = hp;
+        }
+      }
+    }
+    if (Array.isArray(snap.prSub)) {
+      for (const [tx, ty, objType, objSub] of snap.prSub) {
+        const pr = this.props.find((p) => p.tx === tx && p.ty === ty && p.objType === objType);
+        if (pr) pr.objSub = objSub;
+      }
     }
 
     // Update actors
@@ -2922,6 +3262,9 @@ export class PipyakiWorld {
         a.coins = s.c;
         a.team = s.tm;
         a.dead = !!s.dd;
+        if (s.sp !== undefined) a.spawning = !!s.sp;
+        if (s.st !== undefined) a.stunTicks = s.st;
+        if (s.ps !== undefined) a.poisonTicks = s.ps;
         a.respawnTimer = s.rt;
         a.invisTicks = s.inv;
         a.berserkTicks = s.bsk;

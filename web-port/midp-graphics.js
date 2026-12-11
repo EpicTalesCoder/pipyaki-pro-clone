@@ -105,12 +105,16 @@ export class MidpGraphics {
     if (this.clipped) {
       this.ctx.restore();
       this.clipped = false;
+      this.ctx.imageSmoothingEnabled = false;
+      this.ctx.fillStyle = this.color;
+      this.ctx.strokeStyle = this.color;
     }
     if (x <= 0 && y <= 0 && w >= this.width && h >= this.height) {
       return;
     }
     this.ctx.save();
     this.clipped = true;
+    this.ctx.imageSmoothingEnabled = false;
     this.ctx.beginPath();
     this.ctx.rect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
     this.ctx.clip();

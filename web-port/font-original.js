@@ -12,15 +12,18 @@
 const COLOR_DEFAULT = '#ffffff';
 const COLOR_DIM = '#b8e094';
 const COLOR_GOLD = '#ffd84d';
+const COLOR_RED = '#ff7070';
 const RGB_DEFAULT = [255, 255, 255];
 const RGB_DIM = [184, 224, 148];
 const RGB_GOLD = [255, 216, 77];
+const RGB_RED = [255, 112, 112];
 
 export class PipyakiFontRenderer {
   constructor() {
     this.fontImg = null;
     this.fontDimImg = null;
     this.fontGoldImg = null;
+    this.fontRedImg = null;
     this.fontText = '';
     this.widths = [];
     this.offsets = [];
@@ -63,9 +66,11 @@ export class PipyakiFontRenderer {
     if (fontImg && typeof document !== 'undefined') {
       this.fontDimImg = tintImage(fontImg, COLOR_DIM);
       this.fontGoldImg = tintImage(fontImg, COLOR_GOLD);
+      this.fontRedImg = tintImage(fontImg, COLOR_RED);
     } else {
       this.fontDimImg = fontImg;
       this.fontGoldImg = fontImg;
+      this.fontRedImg = fontImg;
     }
 
     if (langTxt) {
@@ -106,42 +111,57 @@ export class PipyakiFontRenderer {
   }
 
   /**
-   * Measure pixel width of a single line (supports ^id~ icon tags and `0~/`1~ color tags).
+   * Measure pixel width of a single line (supports ^id~ icon tags and `0~/`1~/`2~ color tags).
+   * Port of b.java:240-260 kerning: glyphs & icons advance by width + charSpacing (-2),
+   * while spaces advance by spaceWidth (5) without double-applying charSpacing.
    */
   measureWidth(str) {
     if (!str) return 0;
     str = String(str).normalize('NFC');
     let w = 0;
+    let lastWasGlyph = false;
     let i = 0;
     while (i < str.length) {
       const ch = str[i];
+      if (ch >= '\u0300' && ch <= '\u036f') {
+        i++;
+        continue;
+      }
       if (ch === '^' || ch === '`') {
         const tilde = str.indexOf('~', i + 1);
         if (tilde !== -1) {
           const num = parseInt(str.slice(i + 1, tilde), 10);
           if (ch === '^' && !Number.isNaN(num) && this.icons[num]) {
-            if (w > 0) w += this.charSpacing;
-            w += this.icons[num].width;
+            w += this.icons[num].width + this.charSpacing;
+            lastWasGlyph = true;
           }
           i = tilde + 1;
           continue;
         }
       }
+      // Port of b.java:258, 433 — stray '~' tag terminators are skipped
+      if (ch === '~') {
+        i++;
+        continue;
+      }
       if (ch === ' ') {
-        if (w > 0) w += this.charSpacing;
         w += this.spaceWidth;
+        lastWasGlyph = false;
         i++;
         continue;
       }
       const gi = this.getGlyphIndex(ch);
       if (gi !== -1) {
-        if (w > 0) w += this.charSpacing;
-        w += this.widths[gi];
+        w += this.widths[gi] + this.charSpacing;
+        lastWasGlyph = true;
       } else if (ch >= '\u0020') {
-        if (w > 0) w += this.charSpacing;
-        w += 6;
+        w += 6 + this.charSpacing;
+        lastWasGlyph = true;
       }
       i++;
+    }
+    if (lastWasGlyph) {
+      w -= this.charSpacing;
     }
     return Math.max(0, w);
   }
@@ -196,7 +216,6 @@ export class PipyakiFontRenderer {
       if (align === 1) cx -= lineW;
       else if (align === 2) cx -= Math.floor(lineW / 2);
 
-      let drewAny = false;
       let i = 0;
       while (i < line.length) {
         const ch = line[i];
@@ -211,11 +230,9 @@ export class PipyakiFontRenderer {
             if (ch === '^') {
               const icon = this.icons[num];
               if (icon && g) {
-                if (drewAny) cx += this.charSpacing;
                 const iy = cy - Math.floor((icon.height - this.height) / 2) - 1;
                 g.drawImage(icon, cx, iy, 0);
-                cx += icon.width;
-                drewAny = true;
+                cx += icon.width + this.charSpacing;
               }
             } else if (!Number.isNaN(num)) {
               tone = num;
@@ -224,39 +241,45 @@ export class PipyakiFontRenderer {
             continue;
           }
         }
+        if (ch === '~') {
+          i++;
+          continue;
+        }
         if (ch === ' ') {
-          if (drewAny) cx += this.charSpacing;
           cx += this.spaceWidth;
-          drewAny = true;
           i++;
           continue;
         }
         const decomp = splitBaseAndMarks(ch);
         const gi = this.getGlyphIndex(decomp.base);
         if (gi !== -1) {
-          if (drewAny) cx += this.charSpacing;
           const gw = this.widths[gi];
           const gx = this.offsets[gi];
-          const sheet = tone === 1 ? (this.fontDimImg || this.fontImg) : tone === 2 ? (this.fontGoldImg || this.fontImg) : this.fontImg;
+          const sheet =
+            tone === 1
+              ? (this.fontDimImg || this.fontImg)
+              : tone === 2
+                ? (this.fontGoldImg || this.fontImg)
+                : tone === 3
+                  ? (this.fontRedImg || this.fontImg)
+                  : this.fontImg;
           if (g && sheet) {
             g.drawRegion(sheet, gx, 0, gw, this.height, 0, cx, cy, 0);
             if (decomp.marks.length > 0 || decomp.strokeBar) {
-              drawDiacritics(g, cx, cy, gw, this.height, decomp, tone === 1 ? RGB_DIM : tone === 2 ? RGB_GOLD : RGB_DEFAULT);
+              const rgb = tone === 1 ? RGB_DIM : tone === 2 ? RGB_GOLD : tone === 3 ? RGB_RED : RGB_DEFAULT;
+              drawDiacritics(g, cx, cy, gw, this.height, decomp, rgb);
             }
           }
-          cx += gw;
-          drewAny = true;
+          cx += gw + this.charSpacing;
         } else {
-          if (drewAny) cx += this.charSpacing;
           if (g) {
-            g.ctx.fillStyle = tone === 1 ? COLOR_DIM : tone === 2 ? COLOR_GOLD : COLOR_DEFAULT;
+            g.ctx.fillStyle = tone === 1 ? COLOR_DIM : tone === 2 ? COLOR_GOLD : tone === 3 ? COLOR_RED : COLOR_DEFAULT;
             g.ctx.font = 'bold 10px monospace';
             g.ctx.textBaseline = 'top';
             g.ctx.textAlign = 'left';
             g.ctx.fillText(ch, cx, cy + 1);
           }
-          cx += 6;
-          drewAny = true;
+          cx += 6 + this.charSpacing;
         }
         i++;
       }
@@ -316,7 +339,7 @@ export class PipyakiFontRenderer {
         const idx = parseInt(iconBuf, 10);
         const ico = this.icons[idx];
         if (ico) {
-          g.drawImage(ico, dx, dy - (ico.height >> 1), 0);
+          g.drawImage(ico, dx, dy + ((this.bigDigitsStrip.e - ico.height) >> 1), 0);
           dx += ico.width;
         }
         continue;
@@ -395,7 +418,7 @@ function drawDiacritics(g, cx, cy, gw, gh, { base, marks, strokeBar, isUpper }, 
     }
   }
 
-  const toneY = hasBaseAccent ? topY - 3 : topY - 1;
+  const toneY = hasBaseAccent ? topY - 2 : topY - 1;
   for (const m of marks) {
     if (m === '\u0301') {
       // Acute ´

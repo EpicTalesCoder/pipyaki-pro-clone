@@ -4,7 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { parseMapBinary, parseMapsList, WEAPON_SHOP_ORDER, SKILL_COSTS } from '../pipyaki-loader.js';
+import {
+  ITEM_MAX_CARRY,
+  ITEM_SHOP_ORDER,
+  ITEM_SPRITE_FRAME,
+  ITEM_START_STORY,
+  parseMapBinary,
+  parseMapsList,
+  SKILL_COSTS,
+  SPRITE_SHEET_SPECS,
+  WEAPON_SHOP_ORDER,
+  WEAPON_SPRITE_FRAME,
+  WEAPON_START_STORY,
+} from '../pipyaki-loader.js';
 import { parseStandardMidi } from '../pipyaki-audio.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -71,5 +83,31 @@ test('verifies font.cfg glyph count, Vietnamese lang strings, and MIDI SMF heade
     const parsed = parseStandardMidi(bytes);
     assert.ok(parsed.events.length > 20, `${mid} should yield MIDI note events`);
     assert.ok(parsed.durationSec > 5, `${mid} duration should exceed 5s`);
+  }
+});
+
+test('verifies SPRITE_SHEET_SPECS against actual PNG files and J2ME shop/icon tables', () => {
+  assert.equal(WEAPON_SPRITE_FRAME.length, 14);
+  assert.equal(WEAPON_SPRITE_FRAME[0], 2);
+  assert.equal(WEAPON_SPRITE_FRAME[13], 15);
+  assert.equal(ITEM_SPRITE_FRAME.length, 6);
+  assert.equal(ITEM_SPRITE_FRAME[0], 16);
+  assert.deepEqual(ITEM_SHOP_ORDER, [2, 1, 0, 4, 5, 3]);
+  assert.deepEqual(ITEM_MAX_CARRY, [-1, -1, -1, -1, -1, -1]);
+  assert.equal(WEAPON_START_STORY[0], 50);
+  assert.equal(ITEM_START_STORY[5], 3);
+
+  for (const [key, spec] of Object.entries(SPRITE_SHEET_SPECS)) {
+    const filePath = path.join(ASSETS_DIR, spec.path);
+    assert.ok(fs.existsSync(filePath), `Missing PNG for SPRITE_SHEET_SPECS.${key}: ${spec.path}`);
+    const hdr = fs.readFileSync(filePath).subarray(0, 24);
+    const pngW = hdr.readUInt32BE(16);
+    const pngH = hdr.readUInt32BE(20);
+    assert.ok(pngW >= spec.w && pngH >= spec.h, `${key} PNG ${pngW}x${pngH} smaller than spec ${spec.w}x${spec.h}`);
+    if (key !== 'bombakaHouseV1') {
+      // wb.java:106 explicitly loads 570x63 bombaka_house_v1.png as 9 frames of 63x63 (+3px trailing pad)
+      assert.equal(pngW % spec.w, 0, `${key} width ${pngW} not divisible by spec.w ${spec.w}`);
+      assert.equal(pngH % spec.h, 0, `${key} height ${pngH} not divisible by spec.h ${spec.h}`);
+    }
   }
 });

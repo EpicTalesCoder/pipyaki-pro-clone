@@ -8,6 +8,9 @@
 export class PipyakiAudio {
   constructor() {
     this.ctx = null;
+    this.musicGain = null;
+    this.musicFilter = null;
+    this.sfxGain = null;
     this.musicEnabled = true;
     this.sfxEnabled = true;
     this.musicVolume = 0.5;
@@ -15,10 +18,10 @@ export class PipyakiAudio {
     this.midiBuffers = {};
     this.parsedMidis = {};
     this.activeTrack = null;
-    this.loopTimer = null;
     this.schedulerTimer = null;
     this.activeNotes = new Set();
     this.unlocked = false;
+    this.pausedByVisibility = false;
   }
 
   setMidiBuffers(buffers) {
@@ -27,7 +30,7 @@ export class PipyakiAudio {
 
   ensureContext() {
     if (this.ctx) {
-      if (this.ctx.state === 'suspended') {
+      if (this.ctx.state === 'suspended' && !this.pausedByVisibility) {
         this.ctx.resume().catch(() => {});
       }
       return this.ctx;
@@ -36,7 +39,15 @@ export class PipyakiAudio {
     if (!AC) return null;
     try {
       this.ctx = new AC();
-      if (this.ctx.state === 'suspended') {
+      this.musicFilter = this.ctx.createBiquadFilter();
+      this.musicFilter.type = 'lowpass';
+      this.musicFilter.frequency.value = 2600;
+      this.musicGain = this.ctx.createGain();
+      this.sfxGain = this.ctx.createGain();
+      this.musicFilter.connect(this.musicGain).connect(this.ctx.destination);
+      this.sfxGain.connect(this.ctx.destination);
+      this._syncBusGains();
+      if (this.ctx.state === 'suspended' && !this.pausedByVisibility) {
         this.ctx.resume().catch(() => {});
       }
       this.unlocked = true;
@@ -46,9 +57,66 @@ export class PipyakiAudio {
     }
   }
 
+  _syncBusGains() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const mLevel = this.musicEnabled && !this.pausedByVisibility ? Math.max(0, Math.min(1, this.musicVolume)) : 0;
+    const sLevel = this.sfxEnabled && !this.pausedByVisibility ? Math.max(0, Math.min(1, this.sfxVolume)) : 0;
+    if (this.musicGain) {
+      try { this.musicGain.gain.setTargetAtTime(mLevel, t, 0.02); } catch { this.musicGain.gain.value = mLevel; }
+    }
+    if (this.sfxGain) {
+      try { this.sfxGain.gain.setTargetAtTime(sLevel, t, 0.01); } catch { this.sfxGain.gain.value = sLevel; }
+    }
+  }
+
+  // Port of ub.b() / ub.c() — live volume update without restarting MIDI track
+  applySettings({ musicEnabled, sfxEnabled, musicVolume, sfxVolume } = {}) {
+    if (musicEnabled !== undefined) this.musicEnabled = Boolean(musicEnabled);
+    if (sfxEnabled !== undefined) this.sfxEnabled = Boolean(sfxEnabled);
+    if (musicVolume !== undefined) this.musicVolume = Math.max(0, Math.min(1, musicVolume));
+    if (sfxVolume !== undefined) this.sfxVolume = Math.max(0, Math.min(1, sfxVolume));
+    this._syncBusGains();
+
+    if (!this.musicEnabled || this.musicVolume <= 0) {
+      const saved = this.activeTrack;
+      this.stopMidi();
+      this.activeTrack = saved;
+    } else if (this.activeTrack && !this.schedulerTimer && !this.pausedByVisibility) {
+      const t = this.activeTrack;
+      this.activeTrack = null;
+      this.playMidi(t);
+    }
+  }
+
+  // Port of rc.hideNotify() -> ub.g() (ub.java:268-270)
+  pause() {
+    this.pausedByVisibility = true;
+    this._syncBusGains();
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  // Port of rc.showNotify() -> ub.h() (ub.java:272-282)
+  resume() {
+    this.pausedByVisibility = false;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    this._syncBusGains();
+    if (this.activeTrack && !this.schedulerTimer && this.musicEnabled && this.musicVolume > 0) {
+      const t = this.activeTrack;
+      this.activeTrack = null;
+      this.playMidi(t);
+    }
+  }
+
   unlock() {
+    this.pausedByVisibility = false;
     const ctx = this.ensureContext();
-    if (ctx && this.activeTrack && !this.schedulerTimer && this.musicEnabled) {
+    this._syncBusGains();
+    if (ctx && this.activeTrack && !this.schedulerTimer && this.musicEnabled && this.musicVolume > 0) {
       const t = this.activeTrack;
       this.activeTrack = null;
       this.playMidi(t);
@@ -102,12 +170,12 @@ export class PipyakiAudio {
     const duration = Math.max(2, midi.durationSec);
 
     const scheduleStep = () => {
-      if (!this.musicEnabled || this.activeTrack !== trackName || !this.ctx || this.ctx.state !== 'running') {
+      if (this.pausedByVisibility || !this.musicEnabled || this.musicVolume <= 0 || this.activeTrack !== trackName || !this.ctx || this.ctx.state !== 'running') {
         lastTickAt = performance.now();
         return;
       }
       const nowMs = performance.now();
-      const dtSec = Math.min(0.25, (nowMs - lastTickAt) / 1000);
+      const dtSec = Math.min(0.2, (nowMs - lastTickAt) / 1000);
       lastTickAt = nowMs;
       songElapsed += dtSec;
 
@@ -130,9 +198,10 @@ export class PipyakiAudio {
 
   triggerMidiNote(ev, when) {
     const ctx = this.ctx;
-    if (!ctx) return;
+    if (!ctx || !this.musicFilter) return;
+    if (this.activeNotes.size >= 24) return;
     const isDrum = ev.channel === 9;
-    const vol = this.musicVolume * (ev.velocity / 127) * (isDrum ? 0.11 : 0.09);
+    const vol = (ev.velocity / 127) * (isDrum ? 0.11 : 0.085);
     if (vol <= 0.001) return;
 
     try {
@@ -145,9 +214,12 @@ export class PipyakiAudio {
         osc.frequency.exponentialRampToValueAtTime(36, when + 0.08);
         gain.gain.setValueAtTime(vol, when);
         gain.gain.exponentialRampToValueAtTime(0.001, when + 0.09);
-        osc.connect(gain).connect(ctx.destination);
+        osc.connect(gain).connect(this.musicFilter);
         this.activeNotes.add(osc);
-        osc.onended = () => this.activeNotes.delete(osc);
+        osc.onended = () => {
+          this.activeNotes.delete(osc);
+          try { gain.disconnect(); } catch {}
+        };
         osc.start(when);
         osc.stop(when + 0.1);
         return;
@@ -157,79 +229,131 @@ export class PipyakiAudio {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       const prog = ev.program || 0;
-      osc.type = prog >= 80 ? 'square' : prog >= 24 && prog < 40 ? 'sawtooth' : 'triangle';
+      osc.type = prog >= 80 && prog < 96 ? 'triangle' : prog >= 24 && prog < 40 ? 'sawtooth' : prog >= 56 && prog < 80 ? 'square' : 'triangle';
       osc.frequency.setValueAtTime(freq, when);
       const dur = Math.min(0.85, Math.max(0.06, ev.durSec));
       gain.gain.setValueAtTime(0.0005, when);
-      gain.gain.linearRampToValueAtTime(vol, when + 0.01);
+      gain.gain.linearRampToValueAtTime(vol, when + 0.012);
       gain.gain.exponentialRampToValueAtTime(0.0005, when + dur);
-      osc.connect(gain).connect(ctx.destination);
+      osc.connect(gain).connect(this.musicFilter);
       this.activeNotes.add(osc);
-      osc.onended = () => this.activeNotes.delete(osc);
+      osc.onended = () => {
+        this.activeNotes.delete(osc);
+        try { gain.disconnect(); } catch {}
+      };
       osc.start(when);
       osc.stop(when + dur + 0.02);
     } catch {}
   }
 
   playSfx(name) {
-    if (!this.sfxEnabled || this.sfxVolume <= 0) return;
+    if (!this.sfxEnabled || this.sfxVolume <= 0 || this.pausedByVisibility) return;
     const ctx = this.ensureContext();
-    if (!ctx || ctx.state !== 'running') return;
+    if (!ctx || !this.sfxGain || ctx.state !== 'running') return;
     const t = ctx.currentTime;
-    const gVol = this.sfxVolume * 0.18;
+    const gVol = 0.2;
 
-    const tone = (type, fStart, fEnd, dur, volMul = 1) => {
+    const tone = (type, fStart, fEnd, dur, volMul = 1, delay = 0) => {
       try {
         const o = ctx.createOscillator();
         const g = ctx.createGain();
+        const t0 = t + delay;
         o.type = type;
-        o.frequency.setValueAtTime(fStart, t);
-        if (fEnd !== fStart) o.frequency.exponentialRampToValueAtTime(Math.max(20, fEnd), t + dur);
-        g.gain.setValueAtTime(gVol * volMul, t);
-        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-        o.connect(g).connect(ctx.destination);
-        o.start(t);
-        o.stop(t + dur + 0.01);
+        o.frequency.setValueAtTime(fStart, t0);
+        if (fEnd !== fStart) o.frequency.exponentialRampToValueAtTime(Math.max(20, fEnd), t0 + dur);
+        g.gain.setValueAtTime(gVol * volMul, t0);
+        g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+        o.connect(g).connect(this.sfxGain);
+        o.onended = () => { try { g.disconnect(); } catch {} };
+        o.start(t0);
+        o.stop(t0 + dur + 0.01);
       } catch {}
     };
 
     switch (name) {
-      case 'menu_move': tone('sine', 520, 620, 0.04, 0.5); break;
-      case 'menu_ok': tone('triangle', 580, 880, 0.08, 0.7); break;
-      case 'denied': tone('sawtooth', 190, 120, 0.14, 0.7); break;
-      case 'throw': tone('triangle', 320, 680, 0.09, 0.7); break;
-      case 'bounce': tone('sine', 240, 480, 0.08, 0.6); break;
-      case 'pickup': tone('triangle', 660, 1120, 0.12, 0.8); break;
-      case 'buy': tone('square', 740, 1320, 0.14, 0.65); break;
-      case 'heal': tone('sine', 440, 990, 0.22, 0.75); break;
-      case 'pain': tone('sawtooth', 320, 140, 0.14, 0.7); break;
-      case 'death': tone('sawtooth', 260, 55, 0.35, 0.85); break;
-      case 'jump': tone('sine', 260, 590, 0.12, 0.6); break;
+      case 'menu_move':
+      case 'move':
+        tone('sine', 520, 620, 0.04, 0.5);
+        break;
+      case 'menu_ok':
+      case 'open':
+        tone('triangle', 580, 880, 0.08, 0.7);
+        break;
+      case 'denied':
+        tone('sawtooth', 190, 120, 0.14, 0.7);
+        break;
+      case 'throw':
+        tone('triangle', 320, 680, 0.09, 0.7);
+        break;
+      case 'put':
+        tone('triangle', 260, 160, 0.07, 0.55);
+        break;
+      case 'bounce':
+      case 'boink':
+        tone('sine', 240, 480, 0.08, 0.6);
+        break;
+      case 'pickup':
+      case 'get':
+        tone('triangle', 660, 1120, 0.12, 0.8);
+        break;
+      case 'buy':
+        tone('square', 740, 1320, 0.14, 0.6);
+        break;
+      case 'heal':
+        tone('sine', 440, 990, 0.22, 0.75);
+        break;
+      case 'egg':
+        tone('triangle', 520, 780, 0.1, 0.7, 0);
+        tone('triangle', 780, 1180, 0.16, 0.75, 0.09);
+        break;
+      case 'rake':
+        tone('sawtooth', 420, 180, 0.11, 0.75);
+        break;
+      case 'infect':
+        tone('sawtooth', 260, 190, 0.18, 0.55);
+        break;
+      case 'pain':
+        tone('sawtooth', 320, 140, 0.14, 0.7);
+        break;
+      case 'death':
+        tone('sawtooth', 260, 55, 0.35, 0.85);
+        break;
+      case 'jump':
+        tone('sine', 260, 590, 0.12, 0.6);
+        break;
+      case 'thunder':
       case 'explosion': {
+        const isThunder = name === 'thunder';
+        const dur = isThunder ? 0.52 : 0.28;
         try {
-          const bufLen = Math.floor(ctx.sampleRate * 0.28);
+          const bufLen = Math.floor(ctx.sampleRate * dur);
           const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
           const ch = buf.getChannelData(0);
           for (let i = 0; i < bufLen; i++) {
-            ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufLen * 0.32));
+            ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufLen * (isThunder ? 0.45 : 0.32)));
           }
           const src = ctx.createBufferSource();
           src.buffer = buf;
           const filter = ctx.createBiquadFilter();
           filter.type = 'lowpass';
-          filter.frequency.setValueAtTime(750, t);
-          filter.frequency.exponentialRampToValueAtTime(90, t + 0.26);
+          filter.frequency.setValueAtTime(isThunder ? 420 : 750, t);
+          filter.frequency.exponentialRampToValueAtTime(65, t + dur - 0.02);
           const g = ctx.createGain();
-          g.gain.setValueAtTime(gVol * 1.4, t);
-          g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
-          src.connect(filter).connect(g).connect(ctx.destination);
+          g.gain.setValueAtTime(gVol * (isThunder ? 1.15 : 1.4), t);
+          g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+          src.connect(filter).connect(g).connect(this.sfxGain);
+          src.onended = () => { try { filter.disconnect(); g.disconnect(); } catch {} };
           src.start(t);
         } catch {}
-        tone('sine', 130, 38, 0.22, 1.0);
+        tone('sine', isThunder ? 90 : 130, 34, isThunder ? 0.4 : 0.22, isThunder ? 0.8 : 1.0);
         break;
       }
-      case 'step': tone('sine', 140, 90, 0.03, 0.22); break;
-      default: tone('triangle', 440, 560, 0.05, 0.4); break;
+      case 'step':
+        tone('sine', 140, 90, 0.03, 0.22);
+        break;
+      default:
+        tone('triangle', 440, 560, 0.05, 0.4);
+        break;
     }
   }
 }

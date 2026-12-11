@@ -790,6 +790,15 @@ export class MultiplayerClient {
     this.callbacks.onMatchStart?.(matchConfig);
   }
 
+  returnToLobby() {
+    if (this.role !== 'host') return;
+    this.cancelCountdown();
+    this.lobby.status = 'lobby';
+    for (const p of this.lobby.players) p.ready = false;
+    this.sendRaw({ type: 'lobbySync', lobby: this.lobby });
+    this.emitLobby();
+  }
+
   sendInput(input) {
     if (this.role !== 'guest' || !this.connected) return;
     this.sendRaw({ type: 'input', clientId: this.clientId, input });
@@ -848,6 +857,15 @@ export class MultiplayerClient {
           this.sendRaw({ type: 'lobbySync', lobby: this.lobby });
           this.emitLobby();
         }
+      } else if (msg.type === 'guestLeave') {
+        const cid = msg.clientId || msg._from;
+        const prevLen = this.lobby.players.length;
+        this.lobby.players = this.lobby.players.filter((x) => x.clientId !== cid || x.isHost);
+        if (this.lobby.players.length !== prevLen) {
+          this.cancelCountdown();
+          this.sendRaw({ type: 'lobbySync', lobby: this.lobby });
+          this.emitLobby();
+        }
       } else if (msg.type === 'input') {
         const p = this.lobby.players.find((x) => x.clientId === msg.clientId);
         if (p && msg.input) {
@@ -861,6 +879,12 @@ export class MultiplayerClient {
       if (msg.type === 'roomFull' && msg.target === this.clientId) {
         this.statusNote = 'Phòng đã đủ 4 người!';
         this.emitLobby();
+      } else if (msg.type === 'hostClosed') {
+        this.connected = false;
+        this.statusNote = 'Chủ phòng đã đóng phòng';
+        this.lobby.status = 'lobby';
+        this.emitLobby();
+        this.callbacks.onHostClosed?.();
       } else if (msg.type === 'lobbySync' && msg.lobby) {
         this.lobby = { ...this.lobby, ...msg.lobby };
         this.emitLobby();
@@ -876,6 +900,11 @@ export class MultiplayerClient {
   }
 
   leaveRoom() {
+    if (this.role === 'guest' && this.roomCode) {
+      this.sendRaw({ type: 'guestLeave', clientId: this.clientId });
+    } else if (this.role === 'host' && this.roomCode) {
+      this.sendRaw({ type: 'hostClosed', roomCode: this.roomCode });
+    }
     this._clearHostBeacon();
     this._clearJoinRetry();
     this.cancelCountdown();
@@ -910,15 +939,22 @@ export class MultiplayerClient {
   }
 }
 
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (ch) => (
+    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;'
+  ));
+}
+
 export function bindMultiplayerLobby({
   client,
   getLang,
   getMapsList,
   onSyncLobbyUi,
   getDefaultNickname,
+  onNicknameChange,
 }) {
   const overlay = document.getElementById('mp-lobby');
-  if (!overlay) return { openLobby() {}, closeLobby() {}, refresh() {} };
+  if (!overlay) return { openLobby() {}, closeLobby() {}, isOpen() { return false; }, refresh() {}, autoJoinFromUrl() { return false; } };
 
   const els = {
     title: document.getElementById('mp-title'),
@@ -957,18 +993,32 @@ export function bindMultiplayerLobby({
     els.nameInput.value = getDefaultNickname();
   }
 
+  let lastPopKey = '';
   function populateModesAndMaps(mode, selectedMap) {
     const lang = getLang();
-    const modes = lang === 'en'
-      ? ['Deathmatch (FFA)', 'Team Match (TDM)', 'Capture the Flag (CTF)']
-      : ['Tử chiến (DM)', 'Đấu đội (TDM)', 'Cướp cờ (CTF)'];
-    if (els.modeSelect) {
-      els.modeSelect.innerHTML = modes.map((m, i) => `<option value="${i}" ${i === mode ? 'selected' : ''}>${m}</option>`).join('');
-    }
     const list = getMapsList();
     const bucket = mode === 1 ? list.tm : mode === 2 ? list.ctf : list.dm;
+    const popKey = `${lang}:${mode}:${bucket.join(',')}`;
+    if (popKey !== lastPopKey) {
+      lastPopKey = popKey;
+      const modes = lang === 'en'
+        ? ['Deathmatch (FFA)', 'Team Match (TDM)', 'Capture the Flag (CTF)']
+        : ['Tử chiến (DM)', 'Đấu đội (TDM)', 'Cướp cờ (CTF)'];
+      if (els.modeSelect) {
+        els.modeSelect.innerHTML = modes.map((m, i) => `<option value="${i}">${m}</option>`).join('');
+      }
+      if (els.levelSelect) {
+        els.levelSelect.innerHTML = bucket.map((m, i) => `<option value="${i}">${m}</option>`).join('');
+      }
+    }
+    if (els.modeSelect && els.modeSelect.value !== String(mode)) {
+      els.modeSelect.value = String(mode);
+    }
     if (els.levelSelect) {
-      els.levelSelect.innerHTML = bucket.map((m, i) => `<option value="${i}" ${m === selectedMap ? 'selected' : ''}>${m}</option>`).join('');
+      const idx = Math.max(0, bucket.indexOf(selectedMap));
+      if (els.levelSelect.value !== String(idx)) {
+        els.levelSelect.value = String(idx);
+      }
     }
   }
 
@@ -1031,7 +1081,7 @@ export function bindMultiplayerLobby({
           const tag = p.isHost ? 'HOST' : `P${p.slot + 1}`;
           const readyLbl = p.ready ? (isEn ? 'READY' : 'SẴN SÀNG') : (isEn ? 'WAITING' : 'CHỜ');
           slotsHtml.push(
-            `<div class="mp-slot"><div class="mp-slot-left"><span class="mp-char-tag ${tCls}">${tag} · ${teamNames[p.team % 4]}</span><strong>${p.name}</strong></div><span class="mp-ready-pill ${p.ready ? 'ready' : ''}">${readyLbl}</span></div>`
+            `<div class="mp-slot"><div class="mp-slot-left"><span class="mp-char-tag ${tCls}">${tag} · ${teamNames[p.team % 4]}</span><strong>${escapeHtml(p.name)}</strong></div><span class="mp-ready-pill ${p.ready ? 'ready' : ''}">${readyLbl}</span></div>`
           );
         }
       }
@@ -1059,10 +1109,20 @@ export function bindMultiplayerLobby({
   }
 
   els.btnClose?.addEventListener('click', () => { overlay.hidden = true; });
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) overlay.hidden = true;
+  });
+  els.codeInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      els.btnJoin?.click();
+    }
+  });
   els.btnCreate?.addEventListener('click', () => {
     showError('');
     const list = getMapsList();
-    const name = els.nameInput?.value || 'Pipyaka';
+    const name = (els.nameInput?.value || 'Pipyaka').trim().slice(0, 12) || 'Pipyaka';
+    onNicknameChange?.(name);
     client.createRoom(name, { mode: 0, mapIdx: 0, mapName: list.dm[0] || 'dm_crossroad', botCount: 2 });
   });
   els.btnJoin?.addEventListener('click', () => {
@@ -1072,7 +1132,8 @@ export function bindMultiplayerLobby({
       showError(getLang() === 'en' ? 'Invalid room code (e.g. PK4829).' : 'Mã phòng không hợp lệ (VD: PK4829).');
       return;
     }
-    const name = els.nameInput?.value || 'Khách';
+    const name = (els.nameInput?.value || 'Khách').trim().slice(0, 12) || 'Khách';
+    onNicknameChange?.(name);
     client.joinRoom(code, name, 1);
   });
   els.btnLeave?.addEventListener('click', () => client.leaveRoom());
@@ -1138,6 +1199,9 @@ export function bindMultiplayerLobby({
     },
     closeLobby() {
       overlay.hidden = true;
+    },
+    isOpen() {
+      return !overlay.hidden;
     },
     refresh(state) {
       render(state);
